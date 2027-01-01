@@ -28,27 +28,72 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
+
+      - name: Inspect runner environment and verify pushed lockfile
+        shell: pwsh
+        run: |
+          Write-Host "Commit SHA: ${{ github.sha }}"
+          Write-Host "Branch/Ref: ${{ github.ref }}"
+          node -e "console.log('Node:', process.version, 'Platform:', process.platform, 'Arch:', process.arch);"
+          Write-Host "npm: $(npm -v)"
+          Write-Host "npm omit config: $(npm config get omit)"
+          @'
+          const fs = require('fs');
+          if (!fs.existsSync('package-lock.json')) {
+            console.error('MISSING package-lock.json in pushed repository!');
+            process.exit(1);
+          }
+          const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+          const ts = lock.packages && lock.packages['node_modules/typescript'];
+          const winTs = lock.packages && lock.packages['node_modules/@typescript/typescript-win32-x64'];
+          console.log('lockfile typescript:', ts && ts.version);
+          console.log('lockfile @typescript/typescript-win32-x64:', winTs ? winTs.version + ' (os=' + winTs.os + ', cpu=' + winTs.cpu + ', optional=' + winTs.optional + ')' : 'MISSING');
+          if (!winTs || !winTs.resolved || !winTs.integrity) {
+            console.error('ERROR: Pushed package-lock.json is stale and missing @typescript/typescript-win32-x64! Push the updated package-lock.json from your workspace.');
+            process.exit(1);
+          }
+          '@ | node
+
+      - name: Remove stale node_modules and clean npm cache
+        shell: pwsh
+        run: |
+          if (Test-Path "node_modules") {
+            Remove-Item -Recurse -Force "node_modules"
+          }
+          npm cache clean --force
 
       - name: Install dependencies cleanly with npm ci
+        env:
+          NPM_CONFIG_OPTIONAL: "true"
         run: npm ci --include=optional --legacy-peer-deps
 
       - name: Verify Windows x64 optional native binaries were installed
         shell: pwsh
         run: |
-          $requiredBins = @(
-            "node_modules/@typescript/typescript-win32-x64",
-            "node_modules/@rolldown/binding-win32-x64-msvc",
-            "node_modules/@tailwindcss/oxide-win32-x64-msvc",
-            "node_modules/lightningcss-win32-x64-msvc",
-            "node_modules/@esbuild/win32-x64"
+          $requiredFiles = @(
+            "node_modules/@typescript/typescript-win32-x64/package.json",
+            "node_modules/@typescript/typescript-win32-x64/lib/tsc.exe",
+            "node_modules/@rolldown/binding-win32-x64-msvc/package.json",
+            "node_modules/@tailwindcss/oxide-win32-x64-msvc/package.json",
+            "node_modules/lightningcss-win32-x64-msvc/package.json",
+            "node_modules/@esbuild/win32-x64/package.json"
           )
-          foreach ($pkg in $requiredBins) {
-            if (-not (Test-Path $pkg)) {
-              Write-Error "Missing Windows x64 optional dependency: $pkg"
-              exit 1
+          $missing = $false
+          foreach ($file in $requiredFiles) {
+            if (-not (Test-Path $file)) {
+              Write-Host "MISSING: $file"
+              $missing = $true
+            } else {
+              $size = (Get-Item $file).Length
+              Write-Host "OK: $file ($size bytes)"
             }
-            Write-Host "OK: $pkg"
+          }
+          if ($missing) {
+            Write-Host "--- Diagnostics ---"
+            npm ls typescript @typescript/typescript-win32-x64 --all
+            Get-ChildItem -Path "node_modules/@typescript" -ErrorAction SilentlyContinue | Format-Table Name, Mode
+            Write-Error "One or more required Windows x64 optional native binaries are missing after npm ci."
+            exit 1
           }
 
       - name: Configure and validate Firebase client config securely
