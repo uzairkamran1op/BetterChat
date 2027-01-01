@@ -37,6 +37,7 @@ interface FriendsViewProps {
   onOpenConversation: (conversationId: string) => void;
   onStartCall: (peerUid: string, mode: 'audio' | 'video') => void;
   onUpdateBlocked: (nextBlocked: string[]) => Promise<void>;
+  friendsError?: string | null;
 }
 
 export function FriendsView({
@@ -49,6 +50,7 @@ export function FriendsView({
   onOpenConversation,
   onStartCall,
   onUpdateBlocked,
+  friendsError,
 }: FriendsViewProps) {
   const [tab, setTab] = useState<'all' | 'incoming' | 'outgoing' | 'add' | 'blocked'>('all');
   const [searchTerm, setSearchTerm] = useState('');
@@ -106,26 +108,92 @@ export function FriendsView({
     }
   };
 
+  const handleDecline = async (req: FriendRequest) => {
+    setBusyId(req.id);
+    setFeedback(null);
+    try {
+      await updateFriendRequestStatus(req.id, 'declined');
+      setFeedback({ type: 'ok', text: 'Friend request declined.' });
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to decline request.' });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCancel = async (req: FriendRequest) => {
+    setBusyId(req.id);
+    setFeedback(null);
+    try {
+      await updateFriendRequestStatus(req.id, 'cancelled');
+      setFeedback({ type: 'ok', text: 'Friend request cancelled.' });
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to cancel request.' });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRemoveFriend = async (uid: string) => {
+    setBusyId(uid);
+    setFeedback(null);
+    try {
+      await removeFriend(currentProfile.uid, uid);
+      setFeedback({ type: 'ok', text: 'Friend removed.' });
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to remove friend.' });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleMessage = async (uid: string) => {
     setBusyId(uid);
+    setFeedback(null);
     try {
       const convId = await ensureDirectConversation(currentProfile.uid, uid);
       onOpenConversation(convId);
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Unable to open conversation.' });
     } finally {
       setBusyId(null);
     }
   };
 
   const handleBlock = async (uid: string) => {
-    const next = Array.from(new Set([...blockedUserIds, uid]));
-    await onUpdateBlocked(next);
-    await removeFriend(currentProfile.uid, uid).catch(() => {});
-    setFeedback({ type: 'ok', text: 'User blocked.' });
+    setBusyId(uid);
+    setFeedback(null);
+    try {
+      const next = Array.from(new Set([...blockedUserIds, uid]));
+      await onUpdateBlocked(next);
+      await removeFriend(currentProfile.uid, uid).catch(() => {});
+      const pendingIncoming = incomingRequests.find((r) => r.fromUid === uid);
+      if (pendingIncoming) {
+        await updateFriendRequestStatus(pendingIncoming.id, 'declined').catch(() => {});
+      }
+      const pendingOutgoing = outgoingRequests.find((r) => r.toUid === uid);
+      if (pendingOutgoing) {
+        await updateFriendRequestStatus(pendingOutgoing.id, 'cancelled').catch(() => {});
+      }
+      setFeedback({ type: 'ok', text: 'User blocked.' });
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to block user.' });
+    } finally {
+      setBusyId(null);
+    }
   };
 
   const handleUnblock = async (uid: string) => {
-    await onUpdateBlocked(blockedUserIds.filter((id) => id !== uid));
-    setFeedback({ type: 'ok', text: 'User unblocked.' });
+    setBusyId(uid);
+    setFeedback(null);
+    try {
+      await onUpdateBlocked(blockedUserIds.filter((id) => id !== uid));
+      setFeedback({ type: 'ok', text: 'User unblocked.' });
+    } catch (err) {
+      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to unblock user.' });
+    } finally {
+      setBusyId(null);
+    }
   };
 
   const testFriendUid = getTestFriendUid(currentProfile.uid);
@@ -236,6 +304,12 @@ export function FriendsView({
           ))}
         </div>
 
+        {friendsError && (
+          <div className="px-4 py-3 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-400 text-xs">
+            {friendsError}
+          </div>
+        )}
+
         {feedback && (
           <div
             className={`px-4 py-3 rounded-xl border text-xs ${
@@ -316,9 +390,10 @@ export function FriendsView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => void removeFriend(currentProfile.uid, uid)}
+                        onClick={() => void handleRemoveFriend(uid)}
+                        disabled={busyId === uid}
                         title="Remove friend"
-                        className="p-2 rounded-lg border border-[var(--bc-border)] text-[var(--bc-text-muted)] hover:text-rose-400 hover:border-rose-500/40 cursor-pointer"
+                        className="p-2 rounded-lg border border-[var(--bc-border)] text-[var(--bc-text-muted)] hover:text-rose-400 hover:border-rose-500/40 cursor-pointer disabled:opacity-50"
                       >
                         <UserMinus className="w-4 h-4" />
                       </button>
@@ -371,8 +446,9 @@ export function FriendsView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => void updateFriendRequestStatus(req.id, 'declined')}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)] cursor-pointer"
+                        onClick={() => void handleDecline(req)}
+                        disabled={busyId === req.id}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)] cursor-pointer disabled:opacity-50"
                       >
                         <X className="w-3.5 h-3.5" />
                         <span>Decline</span>
@@ -408,8 +484,9 @@ export function FriendsView({
                     </div>
                     <button
                       type="button"
-                      onClick={() => void updateFriendRequestStatus(req.id, 'cancelled')}
-                      className="px-3.5 py-2 rounded-xl text-xs border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)] cursor-pointer"
+                      onClick={() => void handleCancel(req)}
+                      disabled={busyId === req.id}
+                      className="px-3.5 py-2 rounded-xl text-xs border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)] cursor-pointer disabled:opacity-50"
                     >
                       Cancel
                     </button>
@@ -448,6 +525,7 @@ export function FriendsView({
                 {searchResults.map((u) => {
                   const isFriend = friendUids.includes(u.uid);
                   const isSent = outgoingRequests.some((r) => r.toUid === u.uid);
+                  const incomingReq = incomingRequests.find((r) => r.fromUid === u.uid);
                   const isBlocked = blockedUserIds.includes(u.uid);
                   return (
                     <div key={u.uid} className="p-4 flex items-center justify-between gap-4">
@@ -470,6 +548,16 @@ export function FriendsView({
                         </button>
                       ) : isBlocked ? (
                         <span className="text-xs text-[var(--bc-text-muted)]">Blocked</span>
+                      ) : incomingReq ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleAccept(incomingReq)}
+                          disabled={busyId === incomingReq.id}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium bg-[var(--bc-accent)] text-[var(--bc-accent-fg)] hover:opacity-90 cursor-pointer disabled:opacity-50"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Accept</span>
+                        </button>
                       ) : isSent ? (
                         <span className="text-xs text-[var(--bc-text-muted)]">Request sent</span>
                       ) : (

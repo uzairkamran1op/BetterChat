@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   collection,
   doc,
@@ -11,8 +11,10 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import {
+  AlertCircle,
   Check,
   CheckCheck,
+  Clock,
   FileText,
   Lock,
   Paperclip,
@@ -20,6 +22,7 @@ import {
   Phone,
   Pin,
   Reply,
+  RotateCcw,
   Search,
   Send,
   ShieldCheck,
@@ -28,9 +31,22 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { decryptDirectMessage, type StoredDeviceKeyBundle } from '../../lib/e2ee';
+import {
+  buildEnvelopeFingerprint,
+  decryptDirectMessage,
+  encryptDirectMessage,
+  evictCachedDecryptedMessage,
+  getCachedDecryptedMessage,
+  setCachedDecryptedMessage,
+  type DecryptResult,
+  type StoredDeviceKeyBundle,
+} from '../../lib/e2ee';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
-import { sendDirectMessageEncrypted, uploadAttachment } from '../../lib/firestoreService';
+import {
+  createDirectMessageId,
+  sendDirectMessageEncrypted,
+  uploadAttachment,
+} from '../../lib/firestoreService';
 import { isTestFriendUid, sendTestFriendEncryptedReply } from '../../lib/testFriend';
 import { formatRelativeDate, formatShortTime } from '../../lib/validation';
 import type { Conversation, DirectMessage, UserProfile } from '../../types';
@@ -48,6 +64,17 @@ interface MessagesViewProps {
   onGoToFriends: () => void;
 }
 
+interface OptimisticMessage {
+  id: string;
+  conversationId: string;
+  text: string;
+  replyToId?: string;
+  createdAt: Date;
+  isEncrypted: boolean;
+  status: 'sending' | 'failed';
+  errorText?: string;
+}
+
 const QUICK_REACTIONS = ['👍', '❤️', '🔥', '😂', '👏'];
 
 export function MessagesView({
@@ -62,9 +89,10 @@ export function MessagesView({
   onGoToFriends,
 }: MessagesViewProps) {
   const [rawMessages, setRawMessages] = useState<DirectMessage[]>([]);
-  const [decryptedMap, setDecryptedMap] = useState<Record<string, { text: string; sigValid: boolean }>>({});
+  const [decryptedMap, setDecryptedMap] = useState<Record<string, DecryptResult>>({});
+  const [optimisticMessages, setOptimisticMessages] = useState<OptimisticMessage[]>([]);
   const [composer, setComposer] = useState('');
-  const [sending, setSending] = useState(false);
+  const [uploadingFile, setUploadingFile] = useState(false);
   const [replyTo, setReplyTo] = useState<DirectMessage | null>(null);
   const [editingMsg, setEditingMsg] = useState<DirectMessage | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -76,22 +104,33 @@ export function MessagesView({
   const typingTimeoutRef = useRef<number | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const markedReadIdsRef = useRef<Set<string>>(new Set());
+  const inflightDecryptRef = useRef<Set<string>>(new Set());
+  const activeConvIdRef = useRef<string | null>(null);
 
   const activeConv = useMemo(
     () => conversations.find((c) => c.id === selectedConversationId) || conversations[0] || null,
     [conversations, selectedConversationId],
   );
+  activeConvIdRef.current = activeConv?.id || null;
 
   const peerUid = activeConv?.participants.find((id) => id !== currentProfile.uid) || '';
   const peerProfile = peerUid ? profilesMap[peerUid] : undefined;
 
-  // Listen to messages in active conversation (paginated limit)
+  // Reset per-thread tracking when switching conversations
+  useEffect(() => {
+    markedReadIdsRef.current.clear();
+    inflightDecryptRef.current.clear();
+  }, [activeConv?.id]);
+
+  // Listen to messages in active conversation (paginated limit, deduped read receipts)
   useEffect(() => {
     if (!activeConv) {
       setRawMessages([]);
       return;
     }
-    const path = `conversations/${activeConv.id}/messages`;
+    const convId = activeConv.id;
+    const path = `conversations/${convId}/messages`;
     const q = query(collection(db, path), orderBy('createdAt', 'asc'), limit(120));
     const unsub = onSnapshot(
       q,
@@ -100,18 +139,57 @@ export function MessagesView({
           id: d.id,
           ...(d.data() as Omit<DirectMessage, 'id'>),
         }));
+
+        // Synchronously hydrate any already-cached decryptions so new/updated
+        // snapshots never flash "Decrypting…" for cached or sender-echoed messages.
+        const syncHits: Record<string, DecryptResult> = {};
+        let hasSyncHit = false;
+        for (const m of docs) {
+          if (m.deleted) {
+            syncHits[m.id] = { text: 'Message deleted', signatureValid: true, failed: false };
+            hasSyncHit = true;
+            continue;
+          }
+          if (!m.isEncrypted) {
+            syncHits[m.id] = { text: m.plaintext || '', signatureValid: false, failed: false };
+            hasSyncHit = true;
+            continue;
+          }
+          const fp = buildEnvelopeFingerprint(m);
+          const cached = getCachedDecryptedMessage(m.id, fp);
+          if (cached) {
+            syncHits[m.id] = cached;
+            hasSyncHit = true;
+          }
+        }
+        if (hasSyncHit) {
+          setDecryptedMap((prev) => ({ ...prev, ...syncHits }));
+        }
+
         setRawMessages(docs);
 
-        // Mark latest incoming message as read when read receipts enabled
+        // Drop optimistic bubbles whose real Firestore doc has arrived
+        const serverIds = new Set(docs.map((d) => d.id));
+        setOptimisticMessages((prev) =>
+          prev.filter((opt) => opt.conversationId !== convId || !serverIds.has(opt.id)),
+        );
+
+        // Mark latest incoming unread messages as read ONCE per session (no feedback loop)
         if (readReceiptsEnabled) {
           const unread = docs.filter(
-            (m) => m.senderId !== currentProfile.uid && !(m.readBy || []).includes(currentProfile.uid),
+            (m) =>
+              m.senderId !== currentProfile.uid &&
+              !(m.readBy || []).includes(currentProfile.uid) &&
+              !markedReadIdsRef.current.has(m.id),
           );
           unread.slice(-5).forEach((m) => {
+            markedReadIdsRef.current.add(m.id);
             void updateDoc(doc(db, path, m.id), {
               readBy: Array.from(new Set([...(m.readBy || []), currentProfile.uid])).slice(0, 2),
               updatedAt: serverTimestamp(),
-            }).catch(() => {});
+            }).catch(() => {
+              markedReadIdsRef.current.delete(m.id);
+            });
           });
         }
       },
@@ -142,41 +220,103 @@ export function MessagesView({
     return unsub;
   }, [activeConv?.id, peerUid]);
 
-  // Decrypt E2EE messages client-side
+  // Incremental async decryption: ONLY decrypt messages missing from session cache
   useEffect(() => {
     if (!deviceKeys || rawMessages.length === 0) return;
     let cancelled = false;
-    const run = async () => {
-      const next: Record<string, { text: string; sigValid: boolean }> = {};
-      await Promise.all(
-        rawMessages.map(async (msg) => {
-          if (msg.deleted) {
-            next[msg.id] = { text: 'Message deleted', sigValid: true };
-            return;
-          }
-          if (!msg.isEncrypted) {
-            next[msg.id] = { text: msg.plaintext || '', sigValid: false };
-            return;
-          }
+
+    const pending: Array<{ msg: DirectMessage; fp: string; inflightKey: string }> = [];
+    const immediateUpdates: Record<string, DecryptResult> = {};
+
+    for (const msg of rawMessages) {
+      if (msg.deleted) {
+        immediateUpdates[msg.id] = { text: 'Message deleted', signatureValid: true, failed: false };
+        continue;
+      }
+      if (!msg.isEncrypted) {
+        immediateUpdates[msg.id] = { text: msg.plaintext || '', signatureValid: false, failed: false };
+        continue;
+      }
+      const fp = buildEnvelopeFingerprint(msg);
+      const cached = getCachedDecryptedMessage(msg.id, fp);
+      if (cached) {
+        if (!decryptedMap[msg.id] || decryptedMap[msg.id].text !== cached.text || decryptedMap[msg.id].failed !== cached.failed) {
+          immediateUpdates[msg.id] = cached;
+        }
+        continue;
+      }
+      const inflightKey = `${msg.id}|${fp}`;
+      if (!inflightDecryptRef.current.has(inflightKey)) {
+        pending.push({ msg, fp, inflightKey });
+      }
+    }
+
+    if (Object.keys(immediateUpdates).length > 0) {
+      setDecryptedMap((prev) => ({ ...prev, ...immediateUpdates }));
+    }
+
+    if (pending.length === 0) return;
+
+    pending.forEach(({ inflightKey }) => inflightDecryptRef.current.add(inflightKey));
+
+    // Decrypt newest messages first so the visible viewport resolves immediately
+    const ordered = [...pending].reverse();
+
+    void Promise.all(
+      ordered.map(async ({ msg, fp, inflightKey }) => {
+        try {
           const senderSigKey =
             msg.senderId === currentProfile.uid
               ? deviceKeys.publicSigningKeyB64
               : peerProfile?.publicSigningKey;
           const res = await decryptDirectMessage(msg, currentProfile.uid, deviceKeys, senderSigKey);
-          next[msg.id] = { text: res.text, sigValid: res.signatureValid };
-        }),
-      );
-      if (!cancelled) setDecryptedMap(next);
-    };
-    void run();
+          setCachedDecryptedMessage(msg.id, fp, res);
+          if (!cancelled) {
+            setDecryptedMap((prev) => ({ ...prev, [msg.id]: res }));
+          }
+        } finally {
+          inflightDecryptRef.current.delete(inflightKey);
+        }
+      }),
+    );
+
     return () => {
       cancelled = true;
     };
   }, [rawMessages, deviceKeys, currentProfile.uid, peerProfile?.publicSigningKey]);
 
+  const handleRetryDecrypt = useCallback(
+    async (msg: DirectMessage) => {
+      if (!deviceKeys || !msg.isEncrypted) return;
+      const fp = buildEnvelopeFingerprint(msg);
+      evictCachedDecryptedMessage(msg.id);
+      setDecryptedMap((prev) => {
+        const copy = { ...prev };
+        delete copy[msg.id];
+        return copy;
+      });
+      const senderSigKey =
+        msg.senderId === currentProfile.uid
+          ? deviceKeys.publicSigningKeyB64
+          : peerProfile?.publicSigningKey;
+      const res = await decryptDirectMessage(msg, currentProfile.uid, deviceKeys, senderSigKey);
+      setCachedDecryptedMessage(msg.id, fp, res);
+      setDecryptedMap((prev) => ({ ...prev, [msg.id]: res }));
+    },
+    [deviceKeys, currentProfile.uid, peerProfile?.publicSigningKey],
+  );
+
+  const threadOptimistic = useMemo(
+    () =>
+      activeConv
+        ? optimisticMessages.filter((o) => o.conversationId === activeConv.id)
+        : [],
+    [optimisticMessages, activeConv],
+  );
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [rawMessages.length, activeConv?.id]);
+  }, [rawMessages.length, threadOptimistic.length, activeConv?.id]);
 
   const emitTyping = (isTyping: boolean) => {
     if (!activeConv) return;
@@ -197,89 +337,198 @@ export function MessagesView({
     }
   };
 
+  const dispatchEncryptedSend = useCallback(
+    async (opts: {
+      conversationId: string;
+      peer: UserProfile;
+      messageId: string;
+      text: string;
+      e2eeEnabled: boolean;
+      replyToId?: string;
+    }) => {
+      try {
+        await sendDirectMessageEncrypted({
+          conversationId: opts.conversationId,
+          senderProfile: currentProfile,
+          recipientProfile: opts.peer,
+          text: opts.text,
+          senderKeys: deviceKeys,
+          e2eeEnabled: opts.e2eeEnabled,
+          replyToId: opts.replyToId,
+          messageId: opts.messageId,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to send message.';
+        setOptimisticMessages((prev) =>
+          prev.map((o) =>
+            o.id === opts.messageId ? { ...o, status: 'failed', errorText: message } : o,
+          ),
+        );
+      }
+    },
+    [currentProfile, deviceKeys],
+  );
+
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeConv || !peerProfile) return;
     const text = composer.trim();
     if (!text) return;
 
-    setSending(true);
     setUploadErr(null);
     emitTyping(false);
 
-    try {
-      if (editingMsg) {
-        // Edit existing message (re-encrypt when E2EE is enabled)
-        if (editingMsg.isEncrypted && deviceKeys && peerProfile.publicIdentityKey) {
-          const { encryptDirectMessage } = await import('../../lib/e2ee');
-          const env = await encryptDirectMessage(text, deviceKeys, peerProfile.publicIdentityKey);
-          await updateDoc(doc(db, 'conversations', activeConv.id, 'messages', editingMsg.id), {
-            ciphertext: env.ciphertext,
-            iv: env.iv,
-            senderEphemeralPubKey: env.senderEphemeralPubKey,
-            signature: env.signature,
-            senderCiphertext: env.senderCiphertext,
-            senderIv: env.senderIv,
-            edited: true,
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          await updateDoc(doc(db, 'conversations', activeConv.id, 'messages', editingMsg.id), {
-            plaintext: text.slice(0, 4000),
-            edited: true,
-            updatedAt: serverTimestamp(),
-          });
-        }
-        setEditingMsg(null);
-      } else {
-        await sendDirectMessageEncrypted({
-          conversationId: activeConv.id,
-          senderProfile: currentProfile,
-          recipientProfile: peerProfile,
-          text,
-          senderKeys: deviceKeys,
-          e2eeEnabled: activeConv.e2eeEnabled,
-          replyToId: replyTo?.id,
-        });
-        setReplyTo(null);
-      }
+    if (editingMsg) {
+      const targetMsg = editingMsg;
+      const convId = activeConv.id;
+      const peer = peerProfile;
+      const previousResult = decryptedMap[targetMsg.id];
+
+      // Clear composer & show updated text immediately (optimistic edit)
+      setEditingMsg(null);
       setComposer('');
-    } catch (err) {
-      setUploadErr(err instanceof Error ? err.message : 'Failed to send message.');
-    } finally {
-      setSending(false);
+      setDecryptedMap((prev) => ({
+        ...prev,
+        [targetMsg.id]: { text, signatureValid: true, failed: false },
+      }));
+
+      void (async () => {
+        try {
+          if (targetMsg.isEncrypted && deviceKeys && peer.publicIdentityKey) {
+            const env = await encryptDirectMessage(text, deviceKeys, peer.publicIdentityKey);
+            const newFp = buildEnvelopeFingerprint({
+              isEncrypted: true,
+              deleted: false,
+              ...env,
+            });
+            setCachedDecryptedMessage(targetMsg.id, newFp, {
+              text,
+              signatureValid: true,
+              failed: false,
+            });
+            await updateDoc(doc(db, 'conversations', convId, 'messages', targetMsg.id), {
+              ciphertext: env.ciphertext,
+              iv: env.iv,
+              senderEphemeralPubKey: env.senderEphemeralPubKey,
+              signature: env.signature,
+              senderCiphertext: env.senderCiphertext,
+              senderIv: env.senderIv,
+              edited: true,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            const newFp = buildEnvelopeFingerprint({
+              isEncrypted: false,
+              deleted: false,
+              plaintext: text.slice(0, 4000),
+            });
+            setCachedDecryptedMessage(targetMsg.id, newFp, {
+              text: text.slice(0, 4000),
+              signatureValid: false,
+              failed: false,
+            });
+            await updateDoc(doc(db, 'conversations', convId, 'messages', targetMsg.id), {
+              plaintext: text.slice(0, 4000),
+              edited: true,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } catch (err) {
+          if (previousResult) {
+            setDecryptedMap((prev) => ({ ...prev, [targetMsg.id]: previousResult }));
+          }
+          setUploadErr(err instanceof Error ? err.message : 'Failed to edit message.');
+        }
+      })();
+      return;
     }
+
+    // Optimistic send: render sender's message IMMEDIATELY (0ms) without blocking on crypto or network
+    const convId = activeConv.id;
+    const peer = peerProfile;
+    const messageId = createDirectMessageId(convId);
+    const willEncrypt = Boolean(activeConv.e2eeEnabled && deviceKeys && peer.publicIdentityKey);
+    const replyToId = replyTo?.id;
+
+    setComposer('');
+    setReplyTo(null);
+    setOptimisticMessages((prev) => [
+      ...prev,
+      {
+        id: messageId,
+        conversationId: convId,
+        text,
+        replyToId,
+        createdAt: new Date(),
+        isEncrypted: willEncrypt,
+        status: 'sending',
+      },
+    ]);
+
+    void dispatchEncryptedSend({
+      conversationId: convId,
+      peer,
+      messageId,
+      text,
+      e2eeEnabled: activeConv.e2eeEnabled,
+      replyToId,
+    });
+  };
+
+  const handleRetrySend = (opt: OptimisticMessage) => {
+    if (!activeConv || !peerProfile || activeConv.id !== opt.conversationId) return;
+    setOptimisticMessages((prev) =>
+      prev.map((o) => (o.id === opt.id ? { ...o, status: 'sending', errorText: undefined } : o)),
+    );
+    void dispatchEncryptedSend({
+      conversationId: opt.conversationId,
+      peer: peerProfile,
+      messageId: opt.id,
+      text: opt.text,
+      e2eeEnabled: activeConv.e2eeEnabled,
+      replyToId: opt.replyToId,
+    });
+  };
+
+  const handleDismissFailed = (id: string) => {
+    setOptimisticMessages((prev) => prev.filter((o) => o.id !== id));
   };
 
   const handleFileSelected = async (file: File) => {
     if (!activeConv || !peerProfile) return;
     setUploadErr(null);
-    setSending(true);
+    setUploadingFile(true);
     try {
       const attachment = await uploadAttachment(
         `encrypted_attachments/${activeConv.id}`,
         file,
         activeConv.e2eeEnabled,
       );
+      const caption = composer.trim() || `Shared ${file.name}`;
+      setComposer('');
       await sendDirectMessageEncrypted({
         conversationId: activeConv.id,
         senderProfile: currentProfile,
         recipientProfile: peerProfile,
-        text: composer.trim() || `Shared ${file.name}`,
+        text: caption,
         senderKeys: deviceKeys,
         e2eeEnabled: activeConv.e2eeEnabled,
         attachment,
       });
-      setComposer('');
     } catch (err) {
       setUploadErr(err instanceof Error ? err.message : 'File upload failed.');
     } finally {
-      setSending(false);
+      setUploadingFile(false);
     }
   };
 
   const handleDelete = async (msg: DirectMessage) => {
     if (!activeConv) return;
+    evictCachedDecryptedMessage(msg.id);
+    setDecryptedMap((prev) => ({
+      ...prev,
+      [msg.id]: { text: 'Message deleted', signatureValid: true, failed: false },
+    }));
     await updateDoc(doc(db, 'conversations', activeConv.id, 'messages', msg.id), {
       deleted: true,
       updatedAt: serverTimestamp(),
@@ -319,6 +568,12 @@ export function MessagesView({
     if (!q) return rawMessages;
     return rawMessages.filter((m) => (decryptedMap[m.id]?.text || '').toLowerCase().includes(q));
   }, [rawMessages, threadSearch, decryptedMap]);
+
+  const visibleOptimistic = useMemo(() => {
+    const q = threadSearch.trim().toLowerCase();
+    if (!q) return threadOptimistic;
+    return threadOptimistic.filter((m) => m.text.toLowerCase().includes(q));
+  }, [threadOptimistic, threadSearch]);
 
   const pinnedMessage = rawMessages.find((m) => m.pinned && !m.deleted);
   const canEncryptActive = Boolean(
@@ -551,7 +806,7 @@ export function MessagesView({
 
             {/* Message list */}
             <div className="flex-1 overflow-y-auto px-5 py-5 space-y-3">
-              {visibleMessages.length === 0 ? (
+              {visibleMessages.length === 0 && visibleOptimistic.length === 0 ? (
                 <div className="h-full flex flex-col items-center justify-center text-center text-xs text-[var(--bc-text-muted)] space-y-2 py-16">
                   <Lock className="w-5 h-5" />
                   <p>
@@ -563,145 +818,212 @@ export function MessagesView({
                   </p>
                 </div>
               ) : (
-                visibleMessages.map((msg) => {
-                  const isMine = msg.senderId === currentProfile.uid;
-                  const decrypted = decryptedMap[msg.id];
-                  const bodyText = msg.deleted
-                    ? 'Message deleted'
-                    : decrypted?.text ?? (msg.isEncrypted ? 'Decrypting…' : msg.plaintext || '');
-                  const replyTarget = msg.replyToId
-                    ? rawMessages.find((m) => m.id === msg.replyToId)
-                    : undefined;
-                  const readByOther =
-                    isMine && (msg.readBy || []).some((u) => u !== currentProfile.uid);
+                <>
+                  {visibleMessages.map((msg) => {
+                    const isMine = msg.senderId === currentProfile.uid;
+                    const decrypted = decryptedMap[msg.id];
+                    const isPendingDecrypt = !msg.deleted && msg.isEncrypted && !decrypted;
+                    const isDecryptFailed = Boolean(!msg.deleted && msg.isEncrypted && decrypted?.failed);
+                    const bodyText = msg.deleted
+                      ? 'Message deleted'
+                      : decrypted?.text ?? (msg.isEncrypted ? 'Decrypting…' : msg.plaintext || '');
+                    const replyTarget = msg.replyToId
+                      ? rawMessages.find((m) => m.id === msg.replyToId)
+                      : undefined;
+                    const readByOther =
+                      isMine && (msg.readBy || []).some((u) => u !== currentProfile.uid);
 
-                  return (
-                    <div
-                      key={msg.id}
-                      className={`group flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
-                    >
-                      <div className="flex items-end gap-2 max-w-[82%] sm:max-w-[70%]">
-                        <div
-                          className={`rounded-2xl px-4 py-2.5 text-sm leading-relaxed border ${
-                            isMine
-                              ? 'bg-[var(--bc-accent)] text-[var(--bc-accent-fg)] border-transparent'
-                              : 'bg-[var(--bc-surface)] text-[var(--bc-text)] border-[var(--bc-border)]'
-                          } ${msg.deleted ? 'italic opacity-60' : ''}`}
-                        >
-                          {replyTarget && (
-                            <p className="text-[11px] opacity-70 pb-1.5 mb-1.5 border-b border-current/20 truncate max-w-xs">
-                              Replying to: {decryptedMap[replyTarget.id]?.text || 'Message'}
-                            </p>
-                          )}
-                          <p className="whitespace-pre-wrap break-words">{bodyText}</p>
-                          {msg.attachment && !msg.deleted && (
-                            <a
-                              href={msg.attachment.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="mt-2 flex items-center gap-2 text-xs underline underline-offset-2 opacity-90"
-                            >
-                              <FileText className="w-3.5 h-3.5 shrink-0" />
-                              <span className="truncate">{msg.attachment.name}</span>
-                              {msg.attachment.encrypted && <Lock className="w-3 h-3 shrink-0" />}
-                            </a>
-                          )}
+                    return (
+                      <div
+                        key={msg.id}
+                        className={`group flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
+                      >
+                        <div className="flex items-end gap-2 max-w-[82%] sm:max-w-[70%]">
                           <div
-                            className={`mt-1 flex items-center gap-1.5 text-[10px] font-mono tabular-nums ${
-                              isMine ? 'opacity-70 justify-end' : 'text-[var(--bc-text-muted)]'
+                            className={`rounded-2xl px-4 py-2.5 text-sm leading-relaxed border ${
+                              isMine
+                                ? 'bg-[var(--bc-accent)] text-[var(--bc-accent-fg)] border-transparent'
+                                : 'bg-[var(--bc-surface)] text-[var(--bc-text)] border-[var(--bc-border)]'
+                            } ${msg.deleted ? 'italic opacity-60' : ''} ${
+                              isDecryptFailed ? 'border-amber-500/40' : ''
                             }`}
                           >
-                            {msg.isEncrypted && !msg.deleted && (
-                              <span title={decrypted?.sigValid ? 'Signature verified' : 'Encrypted'}>
-                                <Lock className="w-2.5 h-2.5 inline" />
-                              </span>
+                            {replyTarget && (
+                              <p className="text-[11px] opacity-70 pb-1.5 mb-1.5 border-b border-current/20 truncate max-w-xs">
+                                Replying to: {decryptedMap[replyTarget.id]?.text || 'Message'}
+                              </p>
                             )}
-                            {msg.edited && !msg.deleted && <span>edited</span>}
-                            <span>{msg.createdAt ? formatShortTime(msg.createdAt.toDate()) : ''}</span>
-                            {isMine &&
-                              (readByOther ? (
-                                <CheckCheck className="w-3 h-3" />
-                              ) : (
-                                <Check className="w-3 h-3" />
-                              ))}
+                            <p
+                              className={`whitespace-pre-wrap break-words ${
+                                isPendingDecrypt ? 'opacity-65 italic text-xs' : ''
+                              }`}
+                            >
+                              {bodyText}
+                            </p>
+                            {isDecryptFailed && (
+                              <button
+                                type="button"
+                                onClick={() => void handleRetryDecrypt(msg)}
+                                className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-medium underline underline-offset-2 opacity-90 hover:opacity-100 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>Retry decryption</span>
+                              </button>
+                            )}
+                            {msg.attachment && !msg.deleted && (
+                              <a
+                                href={msg.attachment.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="mt-2 flex items-center gap-2 text-xs underline underline-offset-2 opacity-90"
+                              >
+                                <FileText className="w-3.5 h-3.5 shrink-0" />
+                                <span className="truncate">{msg.attachment.name}</span>
+                                {msg.attachment.encrypted && <Lock className="w-3 h-3 shrink-0" />}
+                              </a>
+                            )}
+                            <div
+                              className={`mt-1 flex items-center gap-1.5 text-[10px] font-mono tabular-nums ${
+                                isMine ? 'opacity-70 justify-end' : 'text-[var(--bc-text-muted)]'
+                              }`}
+                            >
+                              {msg.isEncrypted && !msg.deleted && (
+                                <span title={decrypted?.signatureValid ? 'Signature verified' : 'Encrypted'}>
+                                  <Lock className="w-2.5 h-2.5 inline" />
+                                </span>
+                              )}
+                              {msg.edited && !msg.deleted && <span>edited</span>}
+                              <span>{msg.createdAt ? formatShortTime(msg.createdAt.toDate()) : ''}</span>
+                              {isMine &&
+                                (readByOther ? (
+                                  <CheckCheck className="w-3 h-3" />
+                                ) : (
+                                  <Check className="w-3 h-3" />
+                                ))}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Reactions */}
+                        {msg.reactions && Object.keys(msg.reactions).length > 0 && (
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {Object.entries(msg.reactions).map(([emoji, users]) => (
+                              <button
+                                key={emoji}
+                                type="button"
+                                onClick={() => void handleReaction(msg, emoji)}
+                                className="text-[11px] px-1.5 py-0.5 rounded-md border border-[var(--bc-border)] bg-[var(--bc-surface)] cursor-pointer tabular-nums"
+                              >
+                                {emoji} {users.length}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Hover action toolbar */}
+                        {!msg.deleted && (
+                          <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity flex items-center gap-1 mt-1 text-[var(--bc-text-muted)]">
+                            {QUICK_REACTIONS.slice(0, 3).map((em) => (
+                              <button
+                                key={em}
+                                type="button"
+                                onClick={() => void handleReaction(msg, em)}
+                                className="p-1 rounded hover:bg-[var(--bc-surface-muted)] text-xs cursor-pointer"
+                                aria-label={`React with ${em}`}
+                              >
+                                {em}
+                              </button>
+                            ))}
+                            <button
+                              type="button"
+                              onClick={() => setReplyTo(msg)}
+                              title="Reply"
+                              className="p-1 rounded hover:bg-[var(--bc-surface-muted)] cursor-pointer"
+                            >
+                              <Reply className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleTogglePin(msg)}
+                              title="Pin"
+                              className="p-1 rounded hover:bg-[var(--bc-surface-muted)] cursor-pointer"
+                            >
+                              <Pin className="w-3.5 h-3.5" />
+                            </button>
+                            {isMine && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingMsg(msg);
+                                    setComposer(decrypted?.text || '');
+                                  }}
+                                  title="Edit"
+                                  className="p-1 rounded hover:bg-[var(--bc-surface-muted)] cursor-pointer"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDelete(msg)}
+                                  title="Delete"
+                                  className="p-1 rounded hover:bg-[var(--bc-surface-muted)] hover:text-rose-400 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {/* Optimistic outgoing messages (shown instantaneously at 0ms) */}
+                  {visibleOptimistic.map((opt) => (
+                    <div key={opt.id} className="flex flex-col items-end">
+                      <div className="flex items-end gap-2 max-w-[82%] sm:max-w-[70%]">
+                        <div
+                          className={`rounded-2xl px-4 py-2.5 text-sm leading-relaxed border bg-[var(--bc-accent)] text-[var(--bc-accent-fg)] ${
+                            opt.status === 'failed'
+                              ? 'border-rose-500/60 opacity-95'
+                              : 'border-transparent opacity-85'
+                          }`}
+                        >
+                          <p className="whitespace-pre-wrap break-words">{opt.text}</p>
+                          <div className="mt-1 flex items-center justify-end gap-1.5 text-[10px] font-mono tabular-nums opacity-75">
+                            {opt.isEncrypted && <Lock className="w-2.5 h-2.5 inline" />}
+                            <span>{formatShortTime(opt.createdAt)}</span>
+                            {opt.status === 'sending' ? (
+                              <Clock className="w-3 h-3" aria-label="Sending" />
+                            ) : (
+                              <AlertCircle className="w-3 h-3 text-rose-300" aria-label="Failed to send" />
+                            )}
                           </div>
                         </div>
                       </div>
-
-                      {/* Reactions */}
-                      {msg.reactions && Object.keys(msg.reactions).length > 0 && (
-                        <div className="flex flex-wrap gap-1 mt-1">
-                          {Object.entries(msg.reactions).map(([emoji, users]) => (
-                            <button
-                              key={emoji}
-                              type="button"
-                              onClick={() => void handleReaction(msg, emoji)}
-                              className="text-[11px] px-1.5 py-0.5 rounded-md border border-[var(--bc-border)] bg-[var(--bc-surface)] cursor-pointer tabular-nums"
-                            >
-                              {emoji} {users.length}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-
-                      {/* Hover action toolbar */}
-                      {!msg.deleted && (
-                        <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity flex items-center gap-1 mt-1 text-[var(--bc-text-muted)]">
-                          {QUICK_REACTIONS.slice(0, 3).map((em) => (
-                            <button
-                              key={em}
-                              type="button"
-                              onClick={() => void handleReaction(msg, em)}
-                              className="p-1 rounded hover:bg-[var(--bc-surface-muted)] text-xs cursor-pointer"
-                              aria-label={`React with ${em}`}
-                            >
-                              {em}
-                            </button>
-                          ))}
+                      {opt.status === 'failed' && (
+                        <div className="mt-1 flex items-center gap-2 text-[11px] text-rose-400">
+                          <span>{opt.errorText || 'Send failed.'}</span>
                           <button
                             type="button"
-                            onClick={() => setReplyTo(msg)}
-                            title="Reply"
-                            className="p-1 rounded hover:bg-[var(--bc-surface-muted)] cursor-pointer"
+                            onClick={() => handleRetrySend(opt)}
+                            className="underline underline-offset-2 hover:text-rose-300 cursor-pointer"
                           >
-                            <Reply className="w-3.5 h-3.5" />
+                            Retry
                           </button>
                           <button
                             type="button"
-                            onClick={() => void handleTogglePin(msg)}
-                            title="Pin"
-                            className="p-1 rounded hover:bg-[var(--bc-surface-muted)] cursor-pointer"
+                            onClick={() => handleDismissFailed(opt.id)}
+                            className="text-[var(--bc-text-muted)] hover:text-[var(--bc-text)] cursor-pointer"
                           >
-                            <Pin className="w-3.5 h-3.5" />
+                            Dismiss
                           </button>
-                          {isMine && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingMsg(msg);
-                                  setComposer(decrypted?.text || '');
-                                }}
-                                title="Edit"
-                                className="p-1 rounded hover:bg-[var(--bc-surface-muted)] cursor-pointer"
-                              >
-                                <Pencil className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleDelete(msg)}
-                                title="Delete"
-                                className="p-1 rounded hover:bg-[var(--bc-surface-muted)] hover:text-rose-400 cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </>
-                          )}
                         </div>
                       )}
                     </div>
-                  );
-                })
+                  ))}
+                </>
               )}
               <div ref={bottomRef} />
             </div>
@@ -713,7 +1035,7 @@ export function MessagesView({
                   <SmilePlus className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">
                     {editingMsg
-                      ? `Editing message`
+                      ? 'Editing message'
                       : `Replying to: ${decryptedMap[replyTo!.id]?.text || 'Message'}`}
                   </span>
                 </span>
@@ -755,7 +1077,7 @@ export function MessagesView({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={sending}
+                disabled={uploadingFile}
                 title="Share file (encrypted before upload when E2EE active)"
                 className="p-2.5 rounded-xl border border-[var(--bc-border)] text-[var(--bc-text-secondary)] hover:text-[var(--bc-text)] hover:bg-[var(--bc-surface-muted)] cursor-pointer disabled:opacity-50"
               >
@@ -776,7 +1098,7 @@ export function MessagesView({
               />
               <button
                 type="submit"
-                disabled={sending || !composer.trim()}
+                disabled={uploadingFile || !composer.trim()}
                 aria-label="Send message"
                 className="p-2.5 rounded-xl bg-[var(--bc-accent)] text-[var(--bc-accent-fg)] hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-40"
               >

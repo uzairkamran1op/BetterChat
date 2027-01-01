@@ -351,6 +351,35 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function deterministicFriendshipId(uidA, uidB) {
+      return uidA < uidB ? 'fr_' + uidA + '_' + uidB : 'fr_' + uidB + '_' + uidA;
+    }
+
+    function isNotAlreadyFriends(frId) {
+      return !exists(/databases/$(database)/documents/friendships/$(frId));
+    }
+
+    function hasNoPendingReverseRequest(reverseReqId) {
+      return !exists(/databases/$(database)/documents/friendRequests/$(reverseReqId))
+        || get(/databases/$(database)/documents/friendRequests/$(reverseReqId)).data.status != 'pending';
+    }
+
+    function isAcceptingPendingRequest(reqId) {
+      return exists(/databases/$(database)/documents/friendRequests/$(reqId))
+        && get(/databases/$(database)/documents/friendRequests/$(reqId)).data.toUid == request.auth.uid
+        && get(/databases/$(database)/documents/friendRequests/$(reqId)).data.status == 'pending'
+        && getAfter(/databases/$(database)/documents/friendRequests/$(reqId)).data.status == 'accepted';
+    }
+
+    function isValidReopenRequest(existingData, incomingData) {
+      return existingData.fromUid == request.auth.uid
+        && existingData.status in ['declined', 'cancelled', 'accepted']
+        && incomingData.status == 'pending'
+        && incomingData.diff(existingData).affectedKeys().hasOnly(['status', 'note', 'updatedAt'])
+        && isNotAlreadyFriends(deterministicFriendshipId(existingData.fromUid, existingData.toUid))
+        && hasNoPendingReverseRequest('req_' + existingData.toUid + '_' + existingData.fromUid);
+    }
+
     // --- Relational Helper Gates ---
     function isConversationParticipant(conversationId) {
       return isSignedIn()
@@ -477,52 +506,86 @@ service cloud.firestore {
 
     // --- Friend Requests ---
     match /friendRequests/{requestId} {
-      allow get: if isVerified() && isValidId(requestId)
-        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+      allow get: if isVerified() && isValidId(requestId) && (
+        (resource != null && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid)) ||
+        (resource == null && (
+          requestId.matches('^req_' + request.auth.uid + '_.+$') ||
+          requestId.matches('^req_.+_' + request.auth.uid + '$')
+        ))
+      );
       allow list: if isVerified()
         && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
       allow create: if isVerified() && isValidId(requestId)
         && isValidFriendRequest(incoming())
         && incoming().fromUid == request.auth.uid
+        && incoming().toUid != request.auth.uid
+        && requestId == 'req_' + incoming().fromUid + '_' + incoming().toUid
         && incoming().status == 'pending'
-        && exists(/databases/$(database)/documents/users/$(incoming().toUid));
+        && exists(/databases/$(database)/documents/users/$(incoming().toUid))
+        && isNotAlreadyFriends(deterministicFriendshipId(incoming().fromUid, incoming().toUid))
+        && hasNoPendingReverseRequest('req_' + incoming().toUid + '_' + incoming().fromUid);
       allow update: if isVerified() && isValidId(requestId) && isValidFriendRequest(incoming())
         && incoming().fromUid == existing().fromUid
         && incoming().toUid == existing().toUid
         && incoming().createdAt == existing().createdAt
-        && existing().status == 'pending'
         && (
-          (existing().toUid == request.auth.uid && incoming().status in ['accepted', 'declined']) ||
-          (existing().fromUid == request.auth.uid && incoming().status == 'cancelled')
-        )
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+          (existing().status == 'pending'
+            && existing().toUid == request.auth.uid
+            && incoming().status in ['accepted', 'declined']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+          (existing().status == 'pending'
+            && existing().fromUid == request.auth.uid
+            && incoming().status == 'cancelled'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+          isValidReopenRequest(existing(), incoming())
+        );
       allow delete: if isVerified() && isValidId(requestId)
         && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
     }
 
     // --- Friendships ---
     match /friendships/{friendshipId} {
-      allow get: if isVerified() && isValidId(friendshipId)
-        && request.auth.uid in existing().participants;
+      allow get: if isVerified() && isValidId(friendshipId) && (
+        (resource != null && request.auth.uid in existing().participants) ||
+        (resource == null && (
+          friendshipId.matches('^fr_' + request.auth.uid + '_.+$') ||
+          friendshipId.matches('^fr_.+_' + request.auth.uid + '$')
+        ))
+      );
       allow list: if isVerified()
         && request.auth.uid in resource.data.participants;
       allow create: if isVerified() && isValidId(friendshipId)
         && isValidFriendship(incoming())
+        && incoming().userA < incoming().userB
+        && incoming().participants == [incoming().userA, incoming().userB]
+        && friendshipId == 'fr_' + incoming().userA + '_' + incoming().userB
         && request.auth.uid in incoming().participants
         && exists(/databases/$(database)/documents/users/$(incoming().userA))
-        && exists(/databases/$(database)/documents/users/$(incoming().userB));
+        && exists(/databases/$(database)/documents/users/$(incoming().userB))
+        && (
+          isMyTestFriend(incoming().userA) ||
+          isMyTestFriend(incoming().userB) ||
+          isAcceptingPendingRequest('req_' + (incoming().userA == request.auth.uid ? incoming().userB : incoming().userA) + '_' + request.auth.uid)
+        );
       allow delete: if isVerified() && isValidId(friendshipId)
         && request.auth.uid in existing().participants;
     }
 
     // --- Direct Conversations (1-to-1 E2EE) ---
     match /conversations/{conversationId} {
-      allow get: if isVerified() && isValidId(conversationId)
-        && request.auth.uid in existing().participants;
+      allow get: if isVerified() && isValidId(conversationId) && (
+        (resource != null && request.auth.uid in existing().participants) ||
+        (resource == null && (
+          conversationId.matches('^dm_' + request.auth.uid + '_.+$') ||
+          conversationId.matches('^dm_.+_' + request.auth.uid + '$')
+        ))
+      );
       allow list: if isVerified()
         && request.auth.uid in resource.data.participants;
       allow create: if isVerified() && isValidId(conversationId)
         && isValidConversation(incoming())
+        && incoming().participants[0] < incoming().participants[1]
+        && conversationId == 'dm_' + incoming().participants[0] + '_' + incoming().participants[1]
         && request.auth.uid in incoming().participants;
       allow update: if isVerified() && isValidId(conversationId)
         && request.auth.uid in existing().participants

@@ -31,6 +31,7 @@ import {
 } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import {
+  clearE2eeSessionCaches,
   getOrCreateDeviceKeys,
   rotateDeviceKeys,
   type StoredDeviceKeyBundle,
@@ -613,6 +614,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // non-blocking
       }
     }
+    clearE2eeSessionCaches();
     await signOut(auth);
   }, []);
 
@@ -627,6 +629,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await deleteDoc(doc(db, 'users', uid, 'settings', 'preferences')).catch(() => {});
     await deleteDoc(doc(db, 'presence', uid)).catch(() => {});
     await deleteDoc(doc(db, 'users', uid)).catch(() => {});
+    clearE2eeSessionCaches();
     await deleteUser(currentUser);
   }, [profile]);
 

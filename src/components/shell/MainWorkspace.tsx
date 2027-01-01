@@ -63,6 +63,7 @@ export function MainWorkspace() {
   const [selectedServerId, setSelectedServerId] = useState<string | null>(null);
   const [activeCallId, setActiveCallId] = useState<string | null>(null);
 
+  const [friendsError, setFriendsError] = useState<string | null>(null);
   const [membershipVersion, setMembershipVersion] = useState(0);
   const uid = user?.uid || '';
 
@@ -135,15 +136,22 @@ export function MainWorkspace() {
   useEffect(() => {
     if (!uid) return;
 
+    const onFriendSyncError = (error: unknown, path: string) => {
+      console.error(`Firestore Error on ${path}:`, error);
+      const msg = error instanceof Error ? error.message : String(error);
+      setFriendsError(`Unable to load ${path}: ${msg}`);
+    };
+
     const unsubFriends = onSnapshot(
       query(collection(db, 'friendships'), where('participants', 'array-contains', uid), limit(200)),
       (snap) => {
+        setFriendsError(null);
         const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Friendship, 'id'>) }));
         setFriendships(list);
         const uids = list.flatMap((f) => f.participants).filter((id) => id !== uid);
         void fetchMultipleProfiles(uids).then((map) => setProfilesMap((prev) => ({ ...prev, ...map })));
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, 'friendships'),
+      (error) => onFriendSyncError(error, 'friendships'),
     );
 
     const unsubIncoming = onSnapshot(
@@ -160,7 +168,7 @@ export function MainWorkspace() {
           setProfilesMap((prev) => ({ ...prev, ...map })),
         );
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, 'friendRequests'),
+      (error) => onFriendSyncError(error, 'friendRequests'),
     );
 
     const unsubOutgoing = onSnapshot(
@@ -177,7 +185,7 @@ export function MainWorkspace() {
           setProfilesMap((prev) => ({ ...prev, ...map })),
         );
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, 'friendRequests'),
+      (error) => onFriendSyncError(error, 'friendRequests'),
     );
 
     const unsubConvs = onSnapshot(
@@ -243,6 +251,16 @@ export function MainWorkspace() {
       unsubNotifs();
     };
   }, [uid, settings.notificationSounds]);
+
+  // Fetch public profiles for blocked users so Blocked tab displays real names/usernames
+  const blockedIdsKey = (privateAccount?.blockedUserIds || []).join(',');
+  useEffect(() => {
+    const blocked = privateAccount?.blockedUserIds || [];
+    if (!uid || blocked.length === 0) return;
+    void fetchMultipleProfiles(blocked).then((map) =>
+      setProfilesMap((prev) => ({ ...prev, ...map })),
+    );
+  }, [uid, blockedIdsKey, privateAccount?.blockedUserIds]);
 
   const handleStartCall = async (peerUid: string, mode: 'audio' | 'video') => {
     if (!profile || !peerUid) return;
@@ -344,6 +362,7 @@ export function MainWorkspace() {
               }}
               onStartCall={(peerUid, mode) => void handleStartCall(peerUid, mode)}
               onUpdateBlocked={updateBlockedUsers}
+              friendsError={friendsError}
             />
           )}
 

@@ -16,7 +16,13 @@ import {
   increment,
 } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
-import { encryptAttachmentBytes, encryptDirectMessage, type StoredDeviceKeyBundle } from './e2ee';
+import {
+  buildEnvelopeFingerprint,
+  encryptAttachmentBytes,
+  encryptDirectMessage,
+  setCachedDecryptedMessage,
+  type StoredDeviceKeyBundle,
+} from './e2ee';
 import { db, handleFirestoreError, OperationType, storage } from './firebase';
 import {
   buildDirectConversationId,
@@ -136,11 +142,18 @@ export async function sendFriendRequest(fromProfile: UserProfile, toUid: string,
   const reverseId = buildFriendRequestId(toUid, fromProfile.uid);
   const friendshipId = buildFriendshipId(fromProfile.uid, toUid);
 
-  const [existingFr, existingReq, existingRev] = await Promise.all([
-    getDoc(doc(db, 'friendships', friendshipId)),
-    getDoc(doc(db, 'friendRequests', reqId)),
-    getDoc(doc(db, 'friendRequests', reverseId)),
-  ]);
+  let existingFr;
+  let existingReq;
+  let existingRev;
+  try {
+    [existingFr, existingReq, existingRev] = await Promise.all([
+      getDoc(doc(db, 'friendships', friendshipId)),
+      getDoc(doc(db, 'friendRequests', reqId)),
+      getDoc(doc(db, 'friendRequests', reverseId)),
+    ]);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, `friendRequests/${reqId}`);
+  }
 
   if (existingFr.exists()) throw new Error('You are already friends with this user.');
   if (existingReq.exists() && existingReq.data().status === 'pending') {
@@ -151,14 +164,22 @@ export async function sendFriendRequest(fromProfile: UserProfile, toUid: string,
   }
 
   try {
-    await setDoc(doc(db, 'friendRequests', reqId), {
-      fromUid: fromProfile.uid,
-      toUid,
-      status: 'pending',
-      note: note.trim().slice(0, 160),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    if (existingReq.exists()) {
+      await updateDoc(doc(db, 'friendRequests', reqId), {
+        status: 'pending',
+        note: note.trim().slice(0, 160),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(doc(db, 'friendRequests', reqId), {
+        fromUid: fromProfile.uid,
+        toUid,
+        status: 'pending',
+        note: note.trim().slice(0, 160),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `friendRequests/${reqId}`);
   }
@@ -254,6 +275,10 @@ export async function ensureDirectConversation(uidA: string, uidB: string): Prom
   }
 }
 
+export function createDirectMessageId(conversationId: string): string {
+  return doc(collection(db, 'conversations', conversationId, 'messages')).id;
+}
+
 export async function sendDirectMessageEncrypted(params: {
   conversationId: string;
   senderProfile: UserProfile;
@@ -263,7 +288,8 @@ export async function sendDirectMessageEncrypted(params: {
   e2eeEnabled: boolean;
   replyToId?: string;
   attachment?: MessageAttachment;
-}): Promise<void> {
+  messageId?: string;
+}): Promise<string | undefined> {
   const {
     conversationId,
     senderProfile,
@@ -273,10 +299,15 @@ export async function sendDirectMessageEncrypted(params: {
     e2eeEnabled,
     replyToId,
     attachment,
+    messageId,
   } = params;
 
   const trimmed = text.trim();
-  if (!trimmed && !attachment) return;
+  if (!trimmed && !attachment) return undefined;
+
+  const msgRef = messageId
+    ? doc(db, 'conversations', conversationId, 'messages', messageId)
+    : doc(collection(db, 'conversations', conversationId, 'messages'));
 
   const canEncrypt = Boolean(e2eeEnabled && senderKeys && recipientProfile.publicIdentityKey);
   const messagePayload: Record<string, unknown> = {
@@ -294,9 +325,11 @@ export async function sendDirectMessageEncrypted(params: {
   if (replyToId) messagePayload.replyToId = replyToId;
   if (attachment) messagePayload.attachment = attachment;
 
+  const plainForCache = trimmed || (attachment ? `[Attachment: ${attachment.name}]` : '');
+
   if (canEncrypt && senderKeys && recipientProfile.publicIdentityKey) {
     const envelope = await encryptDirectMessage(
-      trimmed || `[Attachment: ${attachment?.name}]`,
+      plainForCache,
       senderKeys,
       recipientProfile.publicIdentityKey,
     );
@@ -306,23 +339,50 @@ export async function sendDirectMessageEncrypted(params: {
     messagePayload.signature = envelope.signature;
     messagePayload.senderCiphertext = envelope.senderCiphertext;
     messagePayload.senderIv = envelope.senderIv;
+
+    // Pre-seed sender's in-memory session cache BEFORE Firestore snapshot arrives
+    // so the message renders instantaneously without a "Decrypting…" flash.
+    const fp = buildEnvelopeFingerprint({
+      isEncrypted: true,
+      deleted: false,
+      ...envelope,
+    });
+    setCachedDecryptedMessage(msgRef.id, fp, {
+      text: plainForCache,
+      signatureValid: true,
+      failed: false,
+    });
   } else {
     messagePayload.plaintext = trimmed.slice(0, 4000);
+    const fp = buildEnvelopeFingerprint({
+      isEncrypted: false,
+      deleted: false,
+      plaintext: trimmed.slice(0, 4000),
+    });
+    setCachedDecryptedMessage(msgRef.id, fp, {
+      text: trimmed.slice(0, 4000),
+      signatureValid: false,
+      failed: false,
+    });
   }
 
   try {
-    await addDoc(collection(db, 'conversations', conversationId, 'messages'), messagePayload);
-    await updateDoc(doc(db, 'conversations', conversationId), {
+    // Single atomic batch cuts write latency in half compared to sequential addDoc + updateDoc
+    const batch = writeBatch(db);
+    batch.set(msgRef, messagePayload);
+    batch.update(doc(db, 'conversations', conversationId), {
       lastMessagePreview: canEncrypt ? 'Encrypted message' : (trimmed || attachment?.name || '').slice(0, 120),
       lastSenderId: senderProfile.uid,
       lastMessageAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `conversations/${conversationId}/messages`);
   }
 
-  await createNotification({
+  // Fire-and-forget notification so sender promise resolves immediately after batch commit
+  void createNotification({
     recipientUid: recipientProfile.uid,
     actorUid: senderProfile.uid,
     type: 'message',
@@ -330,6 +390,8 @@ export async function sendDirectMessageEncrypted(params: {
     body: canEncrypt ? 'Sent an encrypted message' : trimmed.slice(0, 120),
     targetId: conversationId,
   });
+
+  return msgRef.id;
 }
 
 export async function uploadAttachment(

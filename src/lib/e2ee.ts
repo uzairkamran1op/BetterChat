@@ -15,6 +15,16 @@ const DB_NAME = 'betterchat-e2ee-keystore';
 const DB_VERSION = 1;
 const STORE_NAME = 'keys';
 
+const MAX_DERIVED_KEY_CACHE = 400;
+const MAX_IMPORTED_KEY_CACHE = 200;
+const MAX_DECRYPTED_MSG_CACHE = 1200;
+
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+const HKDF_SALT = TEXT_ENCODER.encode('BetterChat-E2EE-v1');
+const INFO_RECIPIENT = TEXT_ENCODER.encode('recipient-msg');
+const INFO_SENDER = TEXT_ENCODER.encode('sender-copy');
+
 export interface StoredDeviceKeyBundle {
   deviceId: string;
   identityKeyPair: CryptoKeyPair; // ECDH P-256 (private non-extractable)
@@ -33,11 +43,102 @@ export interface EncryptedEnvelope {
   senderIv: string;
 }
 
+export interface DecryptResult {
+  text: string;
+  signatureValid: boolean;
+  failed: boolean;
+}
+
+export interface DecryptedCacheEntry extends DecryptResult {
+  fingerprint: string;
+}
+
+// --- Session-scoped in-memory crypto caches (cleared on logout / key rotation) ---
+let keyStorePromise: Promise<IDBDatabase> | null = null;
+const importedEcdhKeyCache = new Map<string, Promise<CryptoKey>>();
+const importedEcdsaKeyCache = new Map<string, Promise<CryptoKey>>();
+const derivedAesKeyCache = new Map<string, Promise<CryptoKey>>();
+const decryptedMessageCache = new Map<string, DecryptedCacheEntry>();
+
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+export function clearE2eeSessionCaches(): void {
+  importedEcdhKeyCache.clear();
+  importedEcdsaKeyCache.clear();
+  derivedAesKeyCache.clear();
+  decryptedMessageCache.clear();
+}
+
+export function buildEnvelopeFingerprint(msg: {
+  isEncrypted?: boolean;
+  deleted?: boolean;
+  plaintext?: string;
+  ciphertext?: string;
+  iv?: string;
+  senderEphemeralPubKey?: string;
+  signature?: string;
+  senderCiphertext?: string;
+  senderIv?: string;
+}): string {
+  if (msg.deleted) return 'deleted';
+  if (!msg.isEncrypted) return `plain:${msg.plaintext || ''}`;
+  return [
+    'enc',
+    msg.senderEphemeralPubKey || '',
+    msg.iv || '',
+    msg.ciphertext || '',
+    msg.senderIv || '',
+    msg.senderCiphertext || '',
+    msg.signature || '',
+  ].join('|');
+}
+
+export function getCachedDecryptedMessage(
+  messageId: string,
+  fingerprint: string,
+): DecryptResult | null {
+  const cached = decryptedMessageCache.get(messageId);
+  if (cached && cached.fingerprint === fingerprint) {
+    return {
+      text: cached.text,
+      signatureValid: cached.signatureValid,
+      failed: cached.failed,
+    };
+  }
+  return null;
+}
+
+export function setCachedDecryptedMessage(
+  messageId: string,
+  fingerprint: string,
+  result: DecryptResult,
+): void {
+  lruSet(
+    decryptedMessageCache,
+    messageId,
+    { fingerprint, ...result },
+    MAX_DECRYPTED_MSG_CACHE,
+  );
+}
+
+export function evictCachedDecryptedMessage(messageId: string): void {
+  decryptedMessageCache.delete(messageId);
+}
+
 function arrayBufferToBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
   let binary = '';
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
   }
   return btoa(binary);
 }
@@ -52,7 +153,8 @@ function base64ToArrayBuffer(b64: string): ArrayBuffer {
 }
 
 function openKeyStore(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (keyStorePromise) return keyStorePromise;
+  keyStorePromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -61,8 +163,12 @@ function openKeyStore(): Promise<IDBDatabase> {
       }
     };
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onerror = () => {
+      keyStorePromise = null;
+      reject(req.error);
+    };
   });
+  return keyStorePromise;
 }
 
 async function idbGet<T>(key: string): Promise<T | null> {
@@ -118,20 +224,25 @@ export async function getOrCreateDeviceKeys(uid: string): Promise<StoredDeviceKe
 }
 
 export async function rotateDeviceKeys(uid: string): Promise<StoredDeviceKeyBundle> {
-  const identityKeyPair = await crypto.subtle.generateKey(
-    { name: 'ECDH', namedCurve: 'P-256' },
-    false, // private key cannot be extracted
-    ['deriveBits'],
-  );
+  clearE2eeSessionCaches();
 
-  const signingKeyPair = await crypto.subtle.generateKey(
-    { name: 'ECDSA', namedCurve: 'P-256' },
-    false,
-    ['sign', 'verify'],
-  );
+  const [identityKeyPair, signingKeyPair] = await Promise.all([
+    crypto.subtle.generateKey(
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false, // private key cannot be extracted
+      ['deriveBits'],
+    ),
+    crypto.subtle.generateKey(
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['sign', 'verify'],
+    ),
+  ]);
 
-  const pubIdentityRaw = await crypto.subtle.exportKey('spki', identityKeyPair.publicKey);
-  const pubSigningRaw = await crypto.subtle.exportKey('spki', signingKeyPair.publicKey);
+  const [pubIdentityRaw, pubSigningRaw] = await Promise.all([
+    crypto.subtle.exportKey('spki', identityKeyPair.publicKey),
+    crypto.subtle.exportKey('spki', signingKeyPair.publicKey),
+  ]);
 
   const publicIdentityKeyB64 = arrayBufferToBase64(pubIdentityRaw);
   const publicSigningKeyB64 = arrayBufferToBase64(pubSigningRaw);
@@ -150,30 +261,42 @@ export async function rotateDeviceKeys(uid: string): Promise<StoredDeviceKeyBund
   return bundle;
 }
 
-async function importEcdhPublicKey(spkiB64: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    'spki',
-    base64ToArrayBuffer(spkiB64),
-    { name: 'ECDH', namedCurve: 'P-256' },
-    true,
-    [],
-  );
+function importEcdhPublicKeyCached(spkiB64: string): Promise<CryptoKey> {
+  const existing = importedEcdhKeyCache.get(spkiB64);
+  if (existing) return existing;
+  const promise = crypto.subtle
+    .importKey('spki', base64ToArrayBuffer(spkiB64), { name: 'ECDH', namedCurve: 'P-256' }, true, [])
+    .catch((err) => {
+      importedEcdhKeyCache.delete(spkiB64);
+      throw err;
+    });
+  lruSet(importedEcdhKeyCache, spkiB64, promise, MAX_IMPORTED_KEY_CACHE);
+  return promise;
 }
 
-async function importEcdsaPublicKey(spkiB64: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    'spki',
-    base64ToArrayBuffer(spkiB64),
-    { name: 'ECDSA', namedCurve: 'P-256' },
-    true,
-    ['verify'],
-  );
+function importEcdsaPublicKeyCached(spkiB64: string): Promise<CryptoKey> {
+  const existing = importedEcdsaKeyCache.get(spkiB64);
+  if (existing) return existing;
+  const promise = crypto.subtle
+    .importKey(
+      'spki',
+      base64ToArrayBuffer(spkiB64),
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      true,
+      ['verify'],
+    )
+    .catch((err) => {
+      importedEcdsaKeyCache.delete(spkiB64);
+      throw err;
+    });
+  lruSet(importedEcdsaKeyCache, spkiB64, promise, MAX_IMPORTED_KEY_CACHE);
+  return promise;
 }
 
 async function deriveAesKey(
   privateKey: CryptoKey,
   publicKey: CryptoKey,
-  infoLabel: string,
+  infoBytes: Uint8Array<ArrayBuffer>,
 ): Promise<CryptoKey> {
   const sharedBits = await crypto.subtle.deriveBits(
     { name: 'ECDH', public: publicKey },
@@ -185,8 +308,8 @@ async function deriveAesKey(
     {
       name: 'HKDF',
       hash: 'SHA-256',
-      salt: new TextEncoder().encode('BetterChat-E2EE-v1'),
-      info: new TextEncoder().encode(infoLabel),
+      salt: HKDF_SALT,
+      info: infoBytes,
     },
     hkdfKey,
     { name: 'AES-GCM', length: 256 },
@@ -195,53 +318,67 @@ async function deriveAesKey(
   );
 }
 
+function deriveCachedSessionAesKey(
+  myBundle: StoredDeviceKeyBundle,
+  ephemeralPubKeyB64: string,
+  purpose: 'recipient' | 'sender',
+): Promise<CryptoKey> {
+  const cacheKey = `${myBundle.deviceId}|${ephemeralPubKeyB64}|${purpose}`;
+  const existing = derivedAesKeyCache.get(cacheKey);
+  if (existing) return existing;
+  const promise = (async () => {
+    const ephemeralPub = await importEcdhPublicKeyCached(ephemeralPubKeyB64);
+    return deriveAesKey(
+      myBundle.identityKeyPair.privateKey,
+      ephemeralPub,
+      purpose === 'sender' ? INFO_SENDER : INFO_RECIPIENT,
+    );
+  })().catch((err) => {
+    derivedAesKeyCache.delete(cacheKey);
+    throw err;
+  });
+  lruSet(derivedAesKeyCache, cacheKey, promise, MAX_DERIVED_KEY_CACHE);
+  return promise;
+}
+
 export async function encryptDirectMessage(
   plaintext: string,
   senderBundle: StoredDeviceKeyBundle,
   recipientPublicIdentityKeyB64: string,
 ): Promise<EncryptedEnvelope> {
-  const encoder = new TextEncoder();
-  const encoded = encoder.encode(plaintext);
+  const encoded = TEXT_ENCODER.encode(plaintext);
 
-  // Ephemeral key pair per message provides forward-secrecy style isolation
-  const ephemeralPair = await crypto.subtle.generateKey(
-    { name: 'ECDH', namedCurve: 'P-256' },
-    true,
-    ['deriveBits'],
-  );
-  const ephemeralPubRaw = await crypto.subtle.exportKey('spki', ephemeralPair.publicKey);
+  // Run ephemeral key generation and cached recipient public key import in parallel
+  const [ephemeralPair, recipientPubKey] = await Promise.all([
+    crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']),
+    importEcdhPublicKeyCached(recipientPublicIdentityKeyB64),
+  ]);
+
+  const ivBytes = new Uint8Array(12);
+  const senderIvBytes = new Uint8Array(12);
+  crypto.getRandomValues(ivBytes);
+  crypto.getRandomValues(senderIvBytes);
+
+  // Derive recipient & self-copy AES keys and export ephemeral public key in parallel
+  const [ephemeralPubRaw, recipientAesKey, senderAesKey] = await Promise.all([
+    crypto.subtle.exportKey('spki', ephemeralPair.publicKey),
+    deriveAesKey(ephemeralPair.privateKey, recipientPubKey, INFO_RECIPIENT),
+    deriveAesKey(ephemeralPair.privateKey, senderBundle.identityKeyPair.publicKey, INFO_SENDER),
+  ]);
+
   const senderEphemeralPubKey = arrayBufferToBase64(ephemeralPubRaw);
 
-  // Derive key for recipient
-  const recipientPubKey = await importEcdhPublicKey(recipientPublicIdentityKeyB64);
-  const recipientAesKey = await deriveAesKey(ephemeralPair.privateKey, recipientPubKey, 'recipient-msg');
-  const ivBytes = new Uint8Array(12);
-  crypto.getRandomValues(ivBytes);
-  const ciphertextBuf = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: ivBytes },
-    recipientAesKey,
-    encoded,
-  );
-
-  // Derive self-copy key so sender can decrypt their own sent history after reload
-  const senderAesKey = await deriveAesKey(
-    ephemeralPair.privateKey,
-    senderBundle.identityKeyPair.publicKey,
-    'sender-copy',
-  );
-  const senderIvBytes = new Uint8Array(12);
-  crypto.getRandomValues(senderIvBytes);
-  const senderCiphertextBuf = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: senderIvBytes },
-    senderAesKey,
-    encoded,
-  );
+  // Encrypt recipient copy and sender self-copy in parallel
+  const [ciphertextBuf, senderCiphertextBuf] = await Promise.all([
+    crypto.subtle.encrypt({ name: 'AES-GCM', iv: ivBytes }, recipientAesKey, encoded),
+    crypto.subtle.encrypt({ name: 'AES-GCM', iv: senderIvBytes }, senderAesKey, encoded),
+  ]);
 
   const ciphertext = arrayBufferToBase64(ciphertextBuf);
   const iv = arrayBufferToBase64(ivBytes.buffer);
 
   // Sign ciphertext + ephemeral key with sender's ECDSA identity key
-  const sigPayload = encoder.encode(`${senderEphemeralPubKey}.${iv}.${ciphertext}`);
+  const sigPayload = TEXT_ENCODER.encode(`${senderEphemeralPubKey}.${iv}.${ciphertext}`);
   const sigBuf = await crypto.subtle.sign(
     { name: 'ECDSA', hash: 'SHA-256' },
     senderBundle.signingKeyPair.privateKey,
@@ -260,6 +397,7 @@ export async function encryptDirectMessage(
 
 export async function decryptDirectMessage(
   msg: {
+    id?: string;
     senderId: string;
     ciphertext?: string;
     iv?: string;
@@ -271,62 +409,84 @@ export async function decryptDirectMessage(
   currentUid: string,
   myBundle: StoredDeviceKeyBundle,
   senderPublicSigningKeyB64?: string,
-): Promise<{ text: string; signatureValid: boolean }> {
+): Promise<DecryptResult> {
   if (!msg.senderEphemeralPubKey) {
-    return { text: '[Encrypted payload missing key material]', signatureValid: false };
+    return {
+      text: '[Encrypted payload missing key material]',
+      signatureValid: false,
+      failed: true,
+    };
   }
 
   try {
-    const ephemeralPub = await importEcdhPublicKey(msg.senderEphemeralPubKey);
     const isSelf = msg.senderId === currentUid;
 
     if (isSelf && msg.senderCiphertext && msg.senderIv) {
-      const senderAes = await deriveAesKey(
-        myBundle.identityKeyPair.privateKey,
-        ephemeralPub,
-        'sender-copy',
+      const senderAes = await deriveCachedSessionAesKey(
+        myBundle,
+        msg.senderEphemeralPubKey,
+        'sender',
       );
       const plainBuf = await crypto.subtle.decrypt(
         { name: 'AES-GCM', iv: base64ToArrayBuffer(msg.senderIv) },
         senderAes,
         base64ToArrayBuffer(msg.senderCiphertext),
       );
-      return { text: new TextDecoder().decode(plainBuf), signatureValid: true };
+      return {
+        text: TEXT_DECODER.decode(plainBuf),
+        signatureValid: true,
+        failed: false,
+      };
     }
 
     if (!msg.ciphertext || !msg.iv) {
-      return { text: '[Encrypted message unavailable]', signatureValid: false };
+      return {
+        text: '[Encrypted message unavailable]',
+        signatureValid: false,
+        failed: true,
+      };
     }
 
-    let signatureValid = false;
-    if (msg.signature && senderPublicSigningKeyB64) {
-      const signingPub = await importEcdsaPublicKey(senderPublicSigningKeyB64);
-      const payload = new TextEncoder().encode(
-        `${msg.senderEphemeralPubKey}.${msg.iv}.${msg.ciphertext}`,
-      );
-      signatureValid = await crypto.subtle.verify(
-        { name: 'ECDSA', hash: 'SHA-256' },
-        signingPub,
-        base64ToArrayBuffer(msg.signature),
-        payload,
-      );
-    }
+    const ephemeralPubB64 = msg.senderEphemeralPubKey;
+    const ivB64 = msg.iv;
+    const ciphertextB64 = msg.ciphertext;
 
-    const aesKey = await deriveAesKey(
-      myBundle.identityKeyPair.privateKey,
-      ephemeralPub,
-      'recipient-msg',
+    // Run ECDSA signature verification and ECDH/HKDF/AES-GCM decryption in parallel
+    const verifyPromise =
+      msg.signature && senderPublicSigningKeyB64
+        ? importEcdsaPublicKeyCached(senderPublicSigningKeyB64).then((signingPub) =>
+            crypto.subtle.verify(
+              { name: 'ECDSA', hash: 'SHA-256' },
+              signingPub,
+              base64ToArrayBuffer(msg.signature!),
+              TEXT_ENCODER.encode(`${ephemeralPubB64}.${ivB64}.${ciphertextB64}`),
+            ),
+          )
+        : Promise.resolve(false);
+
+    const decryptPromise = deriveCachedSessionAesKey(
+      myBundle,
+      ephemeralPubB64,
+      'recipient',
+    ).then((aesKey) =>
+      crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: base64ToArrayBuffer(ivB64) },
+        aesKey,
+        base64ToArrayBuffer(ciphertextB64),
+      ),
     );
-    const plainBuf = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: base64ToArrayBuffer(msg.iv) },
-      aesKey,
-      base64ToArrayBuffer(msg.ciphertext),
-    );
-    return { text: new TextDecoder().decode(plainBuf), signatureValid };
+
+    const [signatureValid, plainBuf] = await Promise.all([verifyPromise, decryptPromise]);
+    return {
+      text: TEXT_DECODER.decode(plainBuf),
+      signatureValid,
+      failed: false,
+    };
   } catch {
     return {
-      text: '[Cannot decrypt — key rotated or sent to a different device]',
+      text: 'Could not decrypt this message (key rotated or sent to another device).',
       signatureValid: false,
+      failed: true,
     };
   }
 }
