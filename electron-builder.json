@@ -2,6 +2,12 @@
   "appId": "com.uzair.betterchat",
   "productName": "BetterChat",
   "copyright": "Copyright © BetterChat — Made by Uzair",
+  "compression": "maximum",
+  "asar": true,
+  "npmRebuild": false,
+  "removePackageScripts": true,
+  "removePackageKeywords": true,
+  "electronLanguages": ["en-US"],
   "directories": {
     "output": "release",
     "buildResources": "build"
@@ -19,12 +25,18 @@
     "dist/**/*",
     "electron/**/*",
     "build/icon.ico",
-    "build/icon.png",
     "firebase-applet-config.json",
     "package.json",
+    "!dist/assets/aistudio/**",
+    "!dist/**/*.map",
+    "!electron/**/*.map",
     "!**/.env*",
     "!**/*.map",
-    "!**/*.log"
+    "!**/*.log",
+    "!**/node_modules/**/*.d.ts",
+    "!**/node_modules/**/*.{md,markdown,ts}",
+    "!**/node_modules/**/{README,CHANGELOG,HISTORY,LICENSE,LICENCE,NOTICE,AUTHORS}*",
+    "!**/node_modules/**/{test,__tests__,tests,docs,doc,example,examples}/**"
   ],
   "win": {
     "icon": "build/icon.ico",

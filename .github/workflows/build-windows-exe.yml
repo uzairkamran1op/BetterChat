@@ -139,6 +139,21 @@ jobs:
       - name: Build production Electron web bundle
         run: npm run build:electron
 
+      - name: Prune non-desktop assets before packaging
+        shell: pwsh
+        run: |
+          if (Test-Path "dist/assets/aistudio") {
+            Remove-Item -Recurse -Force "dist/assets/aistudio"
+            Write-Host "Removed unused AI Studio screenshot directory from dist/."
+          }
+          $pkg = Get-Content -Path "package.json" -Raw | ConvertFrom-Json
+          $prodDeps = @($pkg.dependencies.PSObject.Properties.Name)
+          Write-Host "Production runtime dependencies for app.asar: $($prodDeps -join ', ')"
+          if ($prodDeps.Count -ne 1 -or $prodDeps[0] -ne "electron-updater") {
+            Write-Error "Unexpected production dependencies in package.json (expected only electron-updater): $($prodDeps -join ', ')"
+            exit 1
+          }
+
       - name: Install Electron and electron-builder
         run: npm install --no-save --legacy-peer-deps electron electron-builder
 
@@ -278,6 +293,17 @@ jobs:
             $mb = [math]::Round($item.Length / 1MB, 2)
             Write-Host "VERIFIED: $($item.Name) — $($item.Length) bytes ($mb MB)"
             "| $($item.Name) | $($item.Length) | $mb MB |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
+          }
+
+          $asarPath = "release/win-unpacked/resources/app.asar"
+          if (Test-Path $asarPath) {
+            $asarMb = [math]::Round((Get-Item $asarPath).Length / 1MB, 2)
+            Write-Host "Packaged app.asar size: $asarMb MB"
+          }
+          $localesDir = "release/win-unpacked/locales"
+          if (Test-Path $localesDir) {
+            $localeFiles = @(Get-ChildItem -Path $localesDir -File)
+            Write-Host "Packaged Chromium locales ($($localeFiles.Count)): $($localeFiles.Name -join ', ')"
           }
 
       - name: Upload BetterChat-1.0.0-x64.exe artifact
