@@ -136,12 +136,41 @@ function verifyPackagedAsar() {
     }
   }
 
-  const jsEntries = entries.filter((e) => e.startsWith('dist/assets/') && e.endsWith('.js'));
-  assert.ok(jsEntries.length >= 1, '[app.asar] No renderer JS bundle found inside app.asar');
+  // Dynamically resolve actual JS and CSS bundle paths from packaged dist/index.html inside app.asar
+  let indexHtmlText = '';
+  try {
+    indexHtmlText = asar.extractFile(asarPath, 'dist/index.html').toString('utf8');
+  } catch (err) {
+    assert.fail(`[app.asar] Failed to extract dist/index.html: ${err.message}`);
+  }
 
-  const combinedAsarJs = jsEntries
-    .map((entry) => asar.extractFile(asarPath, entry).toString('utf8'))
+  const scriptSrcMatches = Array.from(indexHtmlText.matchAll(/src=["']([^"']+\.js)["']/g)).map((m) => m[1]);
+  assert.ok(scriptSrcMatches.length >= 1, '[app.asar] No <script src="..."> tags found in packaged dist/index.html');
+
+  const resolvedJsEntries = scriptSrcMatches.map((srcPath) => {
+    const cleanSrc = srcPath.replace(/^\.\//, '').replace(/^[\\/]+/, '');
+    const candidate = cleanSrc.startsWith('dist/') ? cleanSrc : `dist/${cleanSrc}`;
+    const normalized = candidate.replace(/\\/g, '/');
+    assert.equal(
+      entries.includes(normalized),
+      true,
+      `[app.asar] Packaged script asset "${normalized}" referenced in index.html was not found in app.asar entries.`,
+    );
+    return normalized;
+  });
+
+  const combinedAsarJs = resolvedJsEntries
+    .map((entry) => {
+      try {
+        const buf = asar.extractFile(asarPath, entry);
+        assert.ok(buf && buf.length > 0, `Packaged JS file ${entry} is empty.`);
+        return buf.toString('utf8');
+      } catch (err) {
+        assert.fail(`Failed to extract packaged JS asset ${entry}: ${err.message}`);
+      }
+    })
     .join('\n');
+
   assertBundleContents(combinedAsarJs, 'app.asar');
 
   const mainInAsar = asar.extractFile(asarPath, 'electron/main.cjs').toString('utf8');
@@ -150,7 +179,7 @@ function verifyPackagedAsar() {
   assert.equal(s3InAsar.includes('safeStorage.encryptString'), true, '[app.asar] electron/s3Desktop.cjs missing safeStorage.encryptString');
   assert.equal(s3InAsar.includes('altare-s3.json'), false, '[app.asar] electron/s3Desktop.cjs contains plaintext JSON reference');
 
-  console.log(`PASS: Verified packaged app.asar (${entries.length} entries) for both NSIS & Portable Windows builds.`);
+  console.log(`PASS: Verified packaged app.asar (${entries.length} entries, resolved scripts: ${resolvedJsEntries.join(', ')}) for both NSIS & Portable Windows builds.`);
 }
 
 verifyDistAndElectronSource();
