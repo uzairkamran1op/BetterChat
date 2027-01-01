@@ -25,7 +25,9 @@ echo [3/4] Building BetterChat bundle...
 call npm run build:electron
 if %errorlevel% neq 0 exit /b 1
 
-echo [4/4] Packaging BetterChat .exe into the "release" folder...
+echo [4/4] Ensuring official icon and packaging BetterChat .exe into the "release" folder...
+call node scripts\generate-windows-icon.cjs
+if %errorlevel% neq 0 exit /b 1
 call npx electron-builder --win --config electron-builder.json --publish never
 if %errorlevel% neq 0 exit /b 1
 

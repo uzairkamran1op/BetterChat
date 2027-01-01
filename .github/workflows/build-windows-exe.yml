@@ -142,6 +142,9 @@ jobs:
       - name: Install Electron and electron-builder
         run: npm install --no-save --legacy-peer-deps electron electron-builder
 
+      - name: Ensure official BetterChat Windows icon assets exist
+        run: node scripts/generate-windows-icon.cjs
+
       - name: Validate official Windows application icon before packaging
         shell: pwsh
         run: |
