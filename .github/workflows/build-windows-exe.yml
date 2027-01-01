@@ -192,47 +192,138 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Read app version for release tag
-        id: version
-        if: success()
-        shell: pwsh
-        run: |
-          $version = (Get-Content "package.json" -Raw | ConvertFrom-Json).version
-          if ([string]::IsNullOrWhiteSpace($version)) {
-            Write-Error "Could not read version from package.json"
-            exit 1
-          }
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
-          "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
-          Write-Host "Release tag: v$version"
-
       - name: Publish or update GitHub Release
         if: success()
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $installer = "release/BetterChat-$VERSION-x64.exe"
-          $portable = "release/BetterChat-Portable-$VERSION.exe"
-          $assets = @($installer, $portable)
+          $ErrorActionPreference = "Stop"
 
-          foreach ($asset in $assets) {
-            if (-not (Test-Path $asset) -or (Get-Item $asset).Length -le 0) {
-              Write-Error "Refusing to publish release: missing or empty asset $asset"
-              exit 1
+          $packageJsonPath = Join-Path $PWD "package.json"
+          if (-not (Test-Path -Path $packageJsonPath -PathType Leaf)) {
+            Write-Error "Root package.json not found at: $packageJsonPath"
+            exit 1
+          }
+
+          $packageJson = Get-Content -Path $packageJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+          $version = if ($null -ne $packageJson.version) { ([string]$packageJson.version).Trim() } else { "" }
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            Write-Error "Refusing to publish release: version in package.json is missing or empty."
+            exit 1
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            Write-Error "Refusing to publish release: invalid version format '$version' in package.json."
+            exit 1
+          }
+
+          $tag = "v$version"
+          $releaseDir = Join-Path $PWD "release"
+          $installerName = "BetterChat-$version-x64.exe"
+          $portableName = "BetterChat-Portable-$version.exe"
+          $installerDest = Join-Path $releaseDir $installerName
+          $portableDest = Join-Path $releaseDir $portableName
+
+          Write-Host "Detected version from package.json: $version"
+          Write-Host "Target release tag: $tag"
+          Write-Host "Expected installer filename: $installerName"
+          Write-Host "Expected portable filename: $portableName"
+
+          $candidates = @(Get-ChildItem -Path $PWD -Recurse -File -Filter "*.exe" -ErrorAction SilentlyContinue | Where-Object {
+            $_.FullName -notmatch '[\\/](node_modules|\.git|win-unpacked|__installer)[\\/]' -and
+            $_.Name -notmatch '^(elevate|unins|uninstall|Update|squirrel)'
+          })
+
+          Write-Host "Discovered EXE candidates ($($candidates.Count)):"
+          foreach ($candidate in $candidates) {
+            Write-Host "  - $($candidate.FullName) ($($candidate.Length) bytes)"
+          }
+
+          $portableSource = $null
+          if ((Test-Path -Path $portableDest -PathType Leaf) -and ((Get-Item -Path $portableDest).Length -gt 0)) {
+            $portableSource = Get-Item -Path $portableDest
+          } else {
+            $portableSource = $candidates | Where-Object { $_.Length -gt 0 -and $_.Name -ieq $portableName } | Sort-Object Length -Descending | Select-Object -First 1
+            if ($null -eq $portableSource) {
+              $portableSource = $candidates | Where-Object { $_.Length -gt 0 -and $_.Name -ilike "*Portable*.exe" } | Sort-Object Length -Descending | Select-Object -First 1
             }
           }
 
-          $installerSize = [math]::Round((Get-Item $installer).Length / 1MB, 2)
-          $portableSize = [math]::Round((Get-Item $portable).Length / 1MB, 2)
-          $installerSha = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
-          $portableSha = (Get-FileHash $portable -Algorithm SHA256).Hash.ToLower()
+          $installerSource = $null
+          if ((Test-Path -Path $installerDest -PathType Leaf) -and ((Get-Item -Path $installerDest).Length -gt 0)) {
+            $installerSource = Get-Item -Path $installerDest
+          } else {
+            $installerSource = $candidates | Where-Object { $_.Length -gt 0 -and $_.Name -ieq $installerName } | Sort-Object Length -Descending | Select-Object -First 1
+            if ($null -eq $installerSource) {
+              $installerSource = $candidates | Where-Object {
+                ($null -eq $portableSource -or $_.FullName -ne $portableSource.FullName) -and
+                $_.Name -notilike "*Portable*.exe" -and
+                ($_.Name -ilike "*x64*.exe" -or $_.Name -ilike "*Setup*.exe")
+              } | Sort-Object Length -Descending | Select-Object -First 1
+            }
+            if ($null -eq $installerSource) {
+              $installerSource = $candidates | Where-Object {
+                ($null -eq $portableSource -or $_.FullName -ne $portableSource.FullName) -and
+                $_.Name -notilike "*Portable*.exe"
+              } | Sort-Object Length -Descending | Select-Object -First 1
+            }
+          }
+
+          if ($null -eq $installerSource -or -not (Test-Path -Path $installerSource.FullName -PathType Leaf)) {
+            Write-Error "Refusing to publish release: could not locate generated Windows x64 installer EXE."
+            exit 1
+          }
+          if ($null -eq $portableSource -or -not (Test-Path -Path $portableSource.FullName -PathType Leaf)) {
+            Write-Error "Refusing to publish release: could not locate generated Windows Portable EXE."
+            exit 1
+          }
+          if ($installerSource.FullName -eq $portableSource.FullName) {
+            Write-Error "Refusing to publish release: installer and portable resolved to the same file ($($installerSource.FullName))."
+            exit 1
+          }
+
+          Write-Host "Located installer EXE: $($installerSource.FullName) ($($installerSource.Length) bytes)"
+          Write-Host "Located portable EXE:  $($portableSource.FullName) ($($portableSource.Length) bytes)"
+
+          if (-not (Test-Path -Path $releaseDir -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+          }
+
+          if ($installerSource.FullName -ne $installerDest) {
+            Write-Host "Copying installer EXE to: $installerDest"
+            Copy-Item -Path $installerSource.FullName -Destination $installerDest -Force
+          }
+          if ($portableSource.FullName -ne $portableDest) {
+            Write-Host "Copying portable EXE to: $portableDest"
+            Copy-Item -Path $portableSource.FullName -Destination $portableDest -Force
+          }
+
+          $assets = @($installerDest, $portableDest)
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -Path $asset -PathType Leaf)) {
+              Write-Error "Refusing to publish release: missing asset $asset"
+              exit 1
+            }
+            $assetItem = Get-Item -Path $asset
+            if ($assetItem.Length -le 0) {
+              Write-Error "Refusing to publish release: empty asset $asset"
+              exit 1
+            }
+            $assetMb = [math]::Round($assetItem.Length / 1MB, 2)
+            Write-Host "Verified release asset: $($assetItem.FullName) ($($assetItem.Length) bytes / $assetMb MB)"
+          }
+
+          $installerSize = [math]::Round((Get-Item -Path $installerDest).Length / 1MB, 2)
+          $portableSize = [math]::Round((Get-Item -Path $portableDest).Length / 1MB, 2)
+          $installerSha = (Get-FileHash -Path $installerDest -Algorithm SHA256).Hash.ToLower()
+          $portableSha = (Get-FileHash -Path $portableDest -Algorithm SHA256).Hash.ToLower()
+
+          Write-Host "Installer SHA-256: $installerSha"
+          Write-Host "Portable SHA-256:  $portableSha"
 
           $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
           $notesContent = @"
-          # BetterChat $TAG (Windows x64)
+          # BetterChat $tag (Windows x64)
 
           **Made by Uzair** — *The OG Developer: Uzair*
 
@@ -242,14 +333,14 @@ jobs:
 
           | File | Type | Size | SHA-256 |
           | --- | --- | ---: | --- |
-          | ``BetterChat-$VERSION-x64.exe`` | Windows x64 Installer (NSIS) | $installerSize MB | ``$installerSha`` |
-          | ``BetterChat-Portable-$VERSION.exe`` | Windows Portable Executable | $portableSize MB | ``$portableSha`` |
+          | ``$installerName`` | Windows x64 Installer (NSIS) | $installerSize MB | ``$installerSha`` |
+          | ``$portableName`` | Windows Portable Executable | $portableSize MB | ``$portableSha`` |
 
           ## Windows Installation Instructions
 
           1. Click either file under **Assets** below to start downloading directly.
-          2. **Installer (``BetterChat-$VERSION-x64.exe``):** Double-click to install BetterChat with Desktop and Start Menu shortcuts.
-          3. **Portable (``BetterChat-Portable-$VERSION.exe``):** Run directly from any folder — no installation required.
+          2. **Installer (``$installerName``):** Double-click to install BetterChat with Desktop and Start Menu shortcuts.
+          3. **Portable (``$portableName``):** Run directly from any folder — no installation required.
           4. **Windows SmartScreen note:** If Windows shows *"Windows protected your PC"* because this build is unsigned, click **More info** and then **Run anyway**.
 
           ## Notes
@@ -259,26 +350,36 @@ jobs:
           "@
           Set-Content -Path $notesPath -Value $notesContent -Encoding UTF8
 
-          gh release view $TAG 2>$null | Out-Null
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "Updating existing GitHub Release $TAG..."
-            gh release upload $TAG $assets --clobber
+          $prevErrorAction = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $tag 2>$null | Out-Null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevErrorAction
+
+          if ($releaseExists) {
+            Write-Host "Updating existing GitHub Release $tag..."
+            gh release upload $tag $assets --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $TAG --title "BetterChat $TAG" --notes-file $notesPath --draft=false --prerelease=false
+            gh release edit $tag --title "BetterChat $tag" --notes-file $notesPath --draft=false --prerelease=false
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            git ls-remote --exit-code --tags origin "refs/tags/$TAG" 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-              Write-Host "Tag $TAG already exists without a release; creating release on existing tag..."
-              gh release create $TAG $assets --title "BetterChat $TAG" --notes-file $notesPath --draft=false --prerelease=false
+            $prevErrorAction = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            git ls-remote --exit-code --tags origin "refs/tags/$tag" 2>$null | Out-Null
+            $tagExists = ($LASTEXITCODE -eq 0)
+            $ErrorActionPreference = $prevErrorAction
+
+            if ($tagExists) {
+              Write-Host "Tag $tag already exists without a release; creating release on existing tag..."
+              gh release create $tag $assets --title "BetterChat $tag" --notes-file $notesPath --draft=false --prerelease=false
             } else {
-              Write-Host "Creating new GitHub Release $TAG on commit ${{ github.sha }}..."
-              gh release create $TAG $assets --title "BetterChat $TAG" --notes-file $notesPath --draft=false --prerelease=false --target "${{ github.sha }}"
+              Write-Host "Creating new GitHub Release $tag on commit ${{ github.sha }}..."
+              gh release create $tag $assets --title "BetterChat $tag" --notes-file $notesPath --draft=false --prerelease=false --target "${{ github.sha }}"
             }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-          $releaseUrl = "https://github.com/${{ github.repository }}/releases/tag/$TAG"
+          $releaseUrl = "https://github.com/${{ github.repository }}/releases/tag/$tag"
           Write-Host "Published release: $releaseUrl"
           "## Published GitHub Release" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
           "Public download page: $releaseUrl" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
