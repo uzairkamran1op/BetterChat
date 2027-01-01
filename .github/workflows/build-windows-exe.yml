@@ -136,6 +136,13 @@ jobs:
       - name: Type-check application
         run: npm run lint
 
+      - name: Clean previous dist and release artifacts
+        shell: pwsh
+        run: |
+          if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
+          if (Test-Path "release") { Remove-Item -Recurse -Force "release" }
+          Write-Host "Cleaned dist/ and release/ directories for fresh build."
+
       - name: Build production Electron web bundle
         run: npm run build:electron
 

@@ -91,15 +91,71 @@ function resolveAsarModule() {
   return require(resolved);
 }
 
+function extractFileSafe(asar, asarPath, entryPath) {
+  const clean = entryPath.replace(/^[\\/]+/, '');
+  const variations = [
+    clean.replace(/\//g, path.sep), // native platform separator (e.g. dist\assets\... on Windows)
+    clean, // posix format (dist/assets/...)
+    clean.replace(/\\/g, '/'),
+    clean.replace(/\//g, '\\'),
+    `/${clean.replace(/\\/g, '/')}`,
+  ];
+
+  for (const v of variations) {
+    try {
+      const buf = asar.extractFile(asarPath, v);
+      if (buf && buf.length > 0) return buf;
+    } catch {
+      // try next variation
+    }
+  }
+
+  // Cross-platform fallback: traverse ASAR filesystem header directly
+  try {
+    const asarDir = path.dirname(require.resolve('@electron/asar', { paths: [rootDir] }));
+    const disk = require(path.join(asarDir, 'disk.js'));
+    const fsObj = disk.readFilesystemSync(asarPath);
+    const segments = clean.split(/[\\/]+/).filter(Boolean);
+    let curr = fsObj.header;
+    for (let i = 0; i < segments.length - 1; i++) {
+      if (!curr.files || !curr.files[segments[i]]) {
+        curr = null;
+        break;
+      }
+      curr = curr.files[segments[i]];
+    }
+    const fileName = segments[segments.length - 1];
+    if (curr && curr.files && curr.files[fileName]) {
+      const fileInfo = curr.files[fileName];
+      return disk.readFileSync(fsObj, clean, fileInfo);
+    }
+  } catch (headerErr) {
+    // continue to assert fail
+  }
+
+  assert.fail(`[app.asar] "${entryPath}" was not found in archive.`);
+}
+
+function resolvePackagedAsarPath() {
+  const candidates = [
+    path.join(rootDir, 'release', 'win-unpacked', 'resources', 'app.asar'),
+    path.join(rootDir, 'release', 'linux-unpacked', 'resources', 'app.asar'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return path.join(rootDir, 'release', 'win-unpacked', 'resources', 'app.asar');
+}
+
 function verifyPackagedAsar() {
   const asar = resolveAsarModule();
-  const asarPath = path.join(rootDir, 'release', 'win-unpacked', 'resources', 'app.asar');
+  const asarPath = resolvePackagedAsarPath();
   assert.equal(fs.existsSync(asarPath), true, `Missing packaged app.asar at ${asarPath}`);
 
   const entries = asar.listPackage(asarPath).map((p) => p.replace(/^[\\/]+/, '').replace(/\\/g, '/'));
   
   // Diagnostic listing of archive entries
-  console.log(`[Diagnostic] Total entries in app.asar: ${entries.length}`);
+  console.log(`[Diagnostic] Total entries in app.asar: ${entries.length} (at ${path.relative(rootDir, asarPath)})`);
 
   const requiredEntries = [
     'dist/index.html',
@@ -149,7 +205,7 @@ function verifyPackagedAsar() {
     if (entries.includes(candidate)) {
       htmlEntryPath = candidate;
       try {
-        indexHtmlText = asar.extractFile(asarPath, candidate).toString('utf8');
+        indexHtmlText = extractFileSafe(asar, asarPath, candidate).toString('utf8');
         break;
       } catch (err) {
         console.warn(`[Diagnostic] Failed to extract ${candidate}: ${err.message}`);
@@ -164,7 +220,7 @@ function verifyPackagedAsar() {
 
   console.log(`[Diagnostic] Renderer HTML entry point located at: ${htmlEntryPath}`);
 
-  // Dynamically resolve script references from HTML
+  // 1. Dynamically resolve script references from HTML
   const scriptSrcMatches = Array.from(indexHtmlText.matchAll(/src=["']([^"']+\.js)["']/g)).map((m) => m[1]);
   
   if (scriptSrcMatches.length === 0) {
@@ -210,10 +266,44 @@ function verifyPackagedAsar() {
 
   console.log(`[Diagnostic] Successfully resolved JavaScript asset paths: ${resolvedJsEntries.join(', ')}`);
 
+  // 2. Dynamically resolve and verify stylesheet references from HTML
+  const linkMatches = Array.from(indexHtmlText.matchAll(/<link\b[^>]*>/gi)).map((m) => m[0]);
+  const cssHrefs = [];
+  for (const tag of linkMatches) {
+    if (/rel=["']stylesheet["']/i.test(tag)) {
+      const hrefMatch = tag.match(/href=["']([^"']+\.css)["']/i);
+      if (hrefMatch) {
+        cssHrefs.push(hrefMatch[1]);
+      }
+    }
+  }
+
+  for (const cssRef of cssHrefs) {
+    const cleanCss = cssRef.replace(/^\.\//, '').replace(/^[\\/]+/, '');
+    const possibleCssPaths = [
+      cleanCss,
+      path.posix.join(path.dirname(htmlEntryPath), cleanCss),
+      cleanCss.startsWith('dist/') ? cleanCss : `dist/${cleanCss}`,
+      `dist/assets/${path.basename(cleanCss)}`,
+    ];
+    let foundCss = '';
+    for (const p of possibleCssPaths) {
+      const norm = p.replace(/\\/g, '/');
+      if (entries.includes(norm)) {
+        foundCss = norm;
+        break;
+      }
+    }
+    assert.ok(foundCss, `[app.asar] Packaged stylesheet reference "${cssRef}" could not be resolved in archive entries.`);
+    const cssBuf = extractFileSafe(asar, asarPath, foundCss);
+    assert.ok(cssBuf && cssBuf.length > 0, `[app.asar] Packaged CSS file "${foundCss}" is empty.`);
+    console.log(`[Diagnostic] Verified packaged stylesheet: ${foundCss} (${cssBuf.length} bytes)`);
+  }
+
   const combinedAsarJs = resolvedJsEntries
     .map((entry) => {
       try {
-        const buf = asar.extractFile(asarPath, entry);
+        const buf = extractFileSafe(asar, asarPath, entry);
         assert.ok(buf && buf.length > 0, `Packaged JS file ${entry} is empty.`);
         return buf.toString('utf8');
       } catch (err) {
@@ -224,8 +314,8 @@ function verifyPackagedAsar() {
 
   assertBundleContents(combinedAsarJs, 'app.asar');
 
-  const mainInAsar = asar.extractFile(asarPath, 'electron/main.cjs').toString('utf8');
-  const s3InAsar = asar.extractFile(asarPath, 'electron/s3Desktop.cjs').toString('utf8');
+  const mainInAsar = extractFileSafe(asar, asarPath, 'electron/main.cjs').toString('utf8');
+  const s3InAsar = extractFileSafe(asar, asarPath, 'electron/s3Desktop.cjs').toString('utf8');
   assert.equal(mainInAsar.includes('safeStorage'), true, '[app.asar] electron/main.cjs missing safeStorage');
   assert.equal(
     s3InAsar.includes('safeStorage.encryptString') || s3InAsar.includes('safeStorageEncrypt'),
