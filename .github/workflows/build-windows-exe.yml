@@ -200,130 +200,195 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          $packageJsonPath = Join-Path $PWD "package.json"
+          # 1. Read and validate version directly from root package.json
+          $packageJsonPath = Join-Path $PWD.Path "package.json"
           if (-not (Test-Path -Path $packageJsonPath -PathType Leaf)) {
-            Write-Error "Root package.json not found at: $packageJsonPath"
+            Write-Error "Refusing to publish release: root package.json not found at $packageJsonPath"
             exit 1
           }
 
           $packageJson = Get-Content -Path $packageJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
-          $version = if ($null -ne $packageJson.version) { ([string]$packageJson.version).Trim() } else { "" }
-          if ([string]::IsNullOrWhiteSpace($version)) {
+          $detectedVersion = if ($null -ne $packageJson.version) { ([string]$packageJson.version).Trim() } else { "" }
+          if ([string]::IsNullOrWhiteSpace($detectedVersion)) {
             Write-Error "Refusing to publish release: version in package.json is missing or empty."
             exit 1
           }
-          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
-            Write-Error "Refusing to publish release: invalid version format '$version' in package.json."
+          if ($detectedVersion -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            Write-Error "Refusing to publish release: invalid version format '$detectedVersion' in package.json."
             exit 1
           }
 
-          $tag = "v$version"
-          $releaseDir = Join-Path $PWD "release"
-          $installerName = "BetterChat-$version-x64.exe"
-          $portableName = "BetterChat-Portable-$version.exe"
-          $installerDest = Join-Path $releaseDir $installerName
-          $portableDest = Join-Path $releaseDir $portableName
+          $env:VERSION = $detectedVersion
+          $env:TAG = "v$detectedVersion"
+          Write-Host "Detected version from package.json: $env:VERSION"
+          Write-Host "Target release tag: $env:TAG"
 
-          Write-Host "Detected version from package.json: $version"
-          Write-Host "Target release tag: $tag"
-          Write-Host "Expected installer filename: $installerName"
-          Write-Host "Expected portable filename: $portableName"
-
-          $candidates = @(Get-ChildItem -Path $PWD -Recurse -File -Filter "*.exe" -ErrorAction SilentlyContinue | Where-Object {
-            $_.FullName -notmatch '[\\/](node_modules|\.git|win-unpacked|__installer)[\\/]' -and
-            $_.Name -notmatch '^(elevate|unins|uninstall|Update|squirrel)'
-          })
-
-          Write-Host "Discovered EXE candidates ($($candidates.Count)):"
-          foreach ($candidate in $candidates) {
-            Write-Host "  - $($candidate.FullName) ($($candidate.Length) bytes)"
+          # 2. Read exact packaging configuration from electron-builder.json
+          $builderConfigPath = Join-Path $PWD.Path "electron-builder.json"
+          if (-not (Test-Path -Path $builderConfigPath -PathType Leaf)) {
+            Write-Error "Refusing to publish release: electron-builder.json not found at $builderConfigPath"
+            exit 1
           }
 
-          $portableSource = $null
-          if ((Test-Path -Path $portableDest -PathType Leaf) -and ((Get-Item -Path $portableDest).Length -gt 0)) {
-            $portableSource = Get-Item -Path $portableDest
+          $builderConfig = Get-Content -Path $builderConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+          $outputDirSetting = if ($null -ne $builderConfig.directories -and -not [string]::IsNullOrWhiteSpace([string]$builderConfig.directories.output)) {
+            ([string]$builderConfig.directories.output).Trim()
           } else {
-            $portableSource = $candidates | Where-Object { $_.Length -gt 0 -and $_.Name -ieq $portableName } | Sort-Object Length -Descending | Select-Object -First 1
-            if ($null -eq $portableSource) {
-              $portableSource = $candidates | Where-Object { $_.Length -gt 0 -and $_.Name -ilike "*Portable*.exe" } | Sort-Object Length -Descending | Select-Object -First 1
-            }
+            "dist"
+          }
+          $outputDir = [System.IO.Path]::GetFullPath((Join-Path $PWD.Path $outputDirSetting))
+          $productName = if (-not [string]::IsNullOrWhiteSpace([string]$builderConfig.productName)) { ([string]$builderConfig.productName).Trim() } else { "BetterChat" }
+
+          # Verify win.target declares both nsis and portable for x64
+          $targets = @($builderConfig.win.target)
+          $hasNsisX64 = $false
+          $hasPortableX64 = $false
+          foreach ($t in $targets) {
+            $tName = if ($t -is [string]) { $t } else { [string]$t.target }
+            $tArch = if ($t -is [string] -or $null -eq $t.arch) { @("x64") } else { @($t.arch) }
+            if ($tName -ieq "nsis" -and ($tArch -contains "x64")) { $hasNsisX64 = $true }
+            if ($tName -ieq "portable" -and ($tArch -contains "x64")) { $hasPortableX64 = $true }
+          }
+          if (-not $hasNsisX64 -or -not $hasPortableX64) {
+            Write-Error "Refusing to publish release: electron-builder.json win.target must include both nsis (x64) and portable (x64)."
+            exit 1
           }
 
-          $installerSource = $null
-          if ((Test-Path -Path $installerDest -PathType Leaf) -and ((Get-Item -Path $installerDest).Length -gt 0)) {
-            $installerSource = Get-Item -Path $installerDest
+          $nsisTemplate = if ($null -ne $builderConfig.nsis -and -not [string]::IsNullOrWhiteSpace([string]$builderConfig.nsis.artifactName)) {
+            ([string]$builderConfig.nsis.artifactName).Trim()
+          } elseif ($null -ne $builderConfig.win -and -not [string]::IsNullOrWhiteSpace([string]$builderConfig.win.artifactName)) {
+            ([string]$builderConfig.win.artifactName).Trim()
           } else {
-            $installerSource = $candidates | Where-Object { $_.Length -gt 0 -and $_.Name -ieq $installerName } | Sort-Object Length -Descending | Select-Object -First 1
-            if ($null -eq $installerSource) {
-              $installerSource = $candidates | Where-Object {
-                ($null -eq $portableSource -or $_.FullName -ne $portableSource.FullName) -and
-                $_.Name -notilike "*Portable*.exe" -and
-                ($_.Name -ilike "*x64*.exe" -or $_.Name -ilike "*Setup*.exe")
-              } | Sort-Object Length -Descending | Select-Object -First 1
-            }
-            if ($null -eq $installerSource) {
-              $installerSource = $candidates | Where-Object {
-                ($null -eq $portableSource -or $_.FullName -ne $portableSource.FullName) -and
-                $_.Name -notilike "*Portable*.exe"
-              } | Sort-Object Length -Descending | Select-Object -First 1
-            }
+            ""
           }
-
-          if ($null -eq $installerSource -or -not (Test-Path -Path $installerSource.FullName -PathType Leaf)) {
-            Write-Error "Refusing to publish release: could not locate generated Windows x64 installer EXE."
-            exit 1
+          $portableTemplate = if ($null -ne $builderConfig.portable -and -not [string]::IsNullOrWhiteSpace([string]$builderConfig.portable.artifactName)) {
+            ([string]$builderConfig.portable.artifactName).Trim()
+          } else {
+            ""
           }
-          if ($null -eq $portableSource -or -not (Test-Path -Path $portableSource.FullName -PathType Leaf)) {
-            Write-Error "Refusing to publish release: could not locate generated Windows Portable EXE."
-            exit 1
-          }
-          if ($installerSource.FullName -eq $portableSource.FullName) {
-            Write-Error "Refusing to publish release: installer and portable resolved to the same file ($($installerSource.FullName))."
+          if ([string]::IsNullOrWhiteSpace($nsisTemplate) -or [string]::IsNullOrWhiteSpace($portableTemplate)) {
+            Write-Error "Refusing to publish release: missing explicit artifactName for nsis or portable in electron-builder.json."
             exit 1
           }
 
-          Write-Host "Located installer EXE: $($installerSource.FullName) ($($installerSource.Length) bytes)"
-          Write-Host "Located portable EXE:  $($portableSource.FullName) ($($portableSource.Length) bytes)"
+          function Resolve-ArtifactName([string]$template, [string]$ver, [string]$arch, [string]$ext, [string]$product) {
+            $resolved = $template.Replace('${version}', $ver).Replace('${arch}', $arch).Replace('${ext}', $ext).Replace('${productName}', $product)
+            if ($resolved -match '\$\{[^}]+\}') {
+              throw "Unresolved placeholder in electron-builder artifactName template '$template': '$resolved'"
+            }
+            return $resolved
+          }
+
+          $installerSourceName = Resolve-ArtifactName $nsisTemplate $env:VERSION "x64" "exe" $productName
+          $portableSourceName = Resolve-ArtifactName $portableTemplate $env:VERSION "x64" "exe" $productName
+
+          $installerSourcePath = [System.IO.Path]::GetFullPath((Join-Path $outputDir $installerSourceName))
+          $portableSourcePath = [System.IO.Path]::GetFullPath((Join-Path $outputDir $portableSourceName))
+
+          Write-Host "Packaging config: $builderConfigPath"
+          Write-Host "Configured output directory: $outputDir"
+          Write-Host "Resolved NSIS source path:     $installerSourcePath"
+          Write-Host "Resolved Portable source path: $portableSourcePath"
+
+          # 3. Validate source paths strictly (no traversal, no helpers/uninstallers, distinct files)
+          $outputPrefix = $outputDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+          $forbiddenPathPattern = '[\\/](node_modules|\.git|win-unpacked|__installer)[\\/]'
+          $forbiddenNamePattern = '^(elevate|unins|uninstall|update|squirrel)|uninstaller'
+
+          foreach ($entry in @(
+            @{ Label = "NSIS installer"; Path = $installerSourcePath },
+            @{ Label = "Portable executable"; Path = $portableSourcePath }
+          )) {
+            if (-not $entry.Path.StartsWith($outputPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+              Write-Error "Refusing to publish release: $($entry.Label) path is outside configured output directory ($($entry.Path))."
+              exit 1
+            }
+            if ($entry.Path -match $forbiddenPathPattern) {
+              Write-Error "Refusing to publish release: $($entry.Label) path points to a forbidden build directory ($($entry.Path))."
+              exit 1
+            }
+            $fileName = [System.IO.Path]::GetFileName($entry.Path)
+            if ($fileName -match $forbiddenNamePattern) {
+              Write-Error "Refusing to publish release: $($entry.Label) filename looks like a helper/uninstaller binary ($fileName)."
+              exit 1
+            }
+            if (-not (Test-Path -Path $entry.Path -PathType Leaf)) {
+              Write-Host "Contents of ${outputDir}:"
+              Get-ChildItem -Path $outputDir -ErrorAction SilentlyContinue | Format-Table Name, Length
+              Write-Error "Refusing to publish release: missing expected $($entry.Label) at $($entry.Path)."
+              exit 1
+            }
+            $item = Get-Item -Path $entry.Path
+            if ($item.Length -le 0) {
+              Write-Error "Refusing to publish release: empty $($entry.Label) (0 bytes) at $($entry.Path)."
+              exit 1
+            }
+          }
+
+          if ($installerSourcePath.Equals($portableSourcePath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Write-Error "Refusing to publish release: NSIS installer and Portable resolved to the same file ($installerSourcePath)."
+            exit 1
+          }
+
+          # 4. Stage exact versioned release assets in release/
+          $releaseDir = [System.IO.Path]::GetFullPath((Join-Path $PWD.Path "release"))
+          $installerDestName = "BetterChat-$($env:VERSION)-x64.exe"
+          $portableDestName = "BetterChat-Portable-$($env:VERSION).exe"
+          $installerDestPath = [System.IO.Path]::GetFullPath((Join-Path $releaseDir $installerDestName))
+          $portableDestPath = [System.IO.Path]::GetFullPath((Join-Path $releaseDir $portableDestName))
 
           if (-not (Test-Path -Path $releaseDir -PathType Container)) {
             New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
           }
 
-          if ($installerSource.FullName -ne $installerDest) {
-            Write-Host "Copying installer EXE to: $installerDest"
-            Copy-Item -Path $installerSource.FullName -Destination $installerDest -Force
+          if (-not $installerSourcePath.Equals($installerDestPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Write-Host "Copying NSIS installer to: $installerDestPath"
+            Copy-Item -Path $installerSourcePath -Destination $installerDestPath -Force
           }
-          if ($portableSource.FullName -ne $portableDest) {
-            Write-Host "Copying portable EXE to: $portableDest"
-            Copy-Item -Path $portableSource.FullName -Destination $portableDest -Force
+          if (-not $portableSourcePath.Equals($portableDestPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Write-Host "Copying Portable executable to: $portableDestPath"
+            Copy-Item -Path $portableSourcePath -Destination $portableDestPath -Force
           }
 
-          $assets = @($installerDest, $portableDest)
-          foreach ($asset in $assets) {
-            if (-not (Test-Path -Path $asset -PathType Leaf)) {
-              Write-Error "Refusing to publish release: missing asset $asset"
+          if ($installerDestPath.Equals($portableDestPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Write-Error "Refusing to publish release: destination installer and portable paths are identical ($installerDestPath)."
+            exit 1
+          }
+
+          foreach ($destPath in @($installerDestPath, $portableDestPath)) {
+            if (-not (Test-Path -Path $destPath -PathType Leaf)) {
+              Write-Error "Refusing to publish release: missing staged asset $destPath"
               exit 1
             }
-            $assetItem = Get-Item -Path $asset
-            if ($assetItem.Length -le 0) {
-              Write-Error "Refusing to publish release: empty asset $asset"
+            if ((Get-Item -Path $destPath).Length -le 0) {
+              Write-Error "Refusing to publish release: empty staged asset $destPath"
               exit 1
             }
-            $assetMb = [math]::Round($assetItem.Length / 1MB, 2)
-            Write-Host "Verified release asset: $($assetItem.FullName) ($($assetItem.Length) bytes / $assetMb MB)"
           }
 
-          $installerSize = [math]::Round((Get-Item -Path $installerDest).Length / 1MB, 2)
-          $portableSize = [math]::Round((Get-Item -Path $portableDest).Length / 1MB, 2)
-          $installerSha = (Get-FileHash -Path $installerDest -Algorithm SHA256).Hash.ToLower()
-          $portableSha = (Get-FileHash -Path $portableDest -Algorithm SHA256).Hash.ToLower()
+          $installerItem = Get-Item -Path $installerDestPath
+          $portableItem = Get-Item -Path $portableDestPath
+          $installerSizeMb = [math]::Round($installerItem.Length / 1MB, 2)
+          $portableSizeMb = [math]::Round($portableItem.Length / 1MB, 2)
+          $installerSha = (Get-FileHash -Path $installerDestPath -Algorithm SHA256).Hash.ToLower()
+          $portableSha = (Get-FileHash -Path $portableDestPath -Algorithm SHA256).Hash.ToLower()
 
-          Write-Host "Installer SHA-256: $installerSha"
-          Write-Host "Portable SHA-256:  $portableSha"
+          Write-Host "=== Verified Release Assets ==="
+          Write-Host "Version:                $env:VERSION"
+          Write-Host "Tag:                    $env:TAG"
+          Write-Host "Installer source path:  $installerSourcePath"
+          Write-Host "Installer dest path:    $installerDestPath"
+          Write-Host "Installer size:         $($installerItem.Length) bytes ($installerSizeMb MB)"
+          Write-Host "Installer SHA-256:      $installerSha"
+          Write-Host "Portable source path:   $portableSourcePath"
+          Write-Host "Portable dest path:     $portableDestPath"
+          Write-Host "Portable size:          $($portableItem.Length) bytes ($portableSizeMb MB)"
+          Write-Host "Portable SHA-256:       $portableSha"
 
+          # 5. Generate release notes
           $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
           $notesContent = @"
-          # BetterChat $tag (Windows x64)
+          # BetterChat $env:TAG (Windows x64)
 
           **Made by Uzair** — *The OG Developer: Uzair*
 
@@ -333,14 +398,14 @@ jobs:
 
           | File | Type | Size | SHA-256 |
           | --- | --- | ---: | --- |
-          | ``$installerName`` | Windows x64 Installer (NSIS) | $installerSize MB | ``$installerSha`` |
-          | ``$portableName`` | Windows Portable Executable | $portableSize MB | ``$portableSha`` |
+          | ``$installerDestName`` | Windows x64 Installer (NSIS) | $installerSizeMb MB | ``$installerSha`` |
+          | ``$portableDestName`` | Windows Portable Executable | $portableSizeMb MB | ``$portableSha`` |
 
           ## Windows Installation Instructions
 
           1. Click either file under **Assets** below to start downloading directly.
-          2. **Installer (``$installerName``):** Double-click to install BetterChat with Desktop and Start Menu shortcuts.
-          3. **Portable (``$portableName``):** Run directly from any folder — no installation required.
+          2. **Installer (``$installerDestName``):** Double-click to install BetterChat with Desktop and Start Menu shortcuts.
+          3. **Portable (``$portableDestName``):** Run directly from any folder — no installation required.
           4. **Windows SmartScreen note:** If Windows shows *"Windows protected your PC"* because this build is unsigned, click **More info** and then **Run anyway**.
 
           ## Notes
@@ -350,36 +415,59 @@ jobs:
           "@
           Set-Content -Path $notesPath -Value $notesContent -Encoding UTF8
 
+          # 6. Check existing release/tag via GitHub CLI and publish safely
           $prevErrorAction = $ErrorActionPreference
           $ErrorActionPreference = "Continue"
-          gh release view $tag 2>$null | Out-Null
-          $releaseExists = ($LASTEXITCODE -eq 0)
+          $viewOutput = (gh release view $env:TAG --json tagName 2>&1) | Out-String
+          $viewExit = $LASTEXITCODE
           $ErrorActionPreference = $prevErrorAction
 
+          if ($viewExit -eq 0) {
+            $releaseExists = $true
+          } elseif ($viewOutput -match 'release not found|Could not resolve to a Release') {
+            $releaseExists = $false
+          } else {
+            Write-Host "Unexpected error from 'gh release view $env:TAG': $viewOutput"
+            exit 1
+          }
+
           if ($releaseExists) {
-            Write-Host "Updating existing GitHub Release $tag..."
-            gh release upload $tag $assets --clobber
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --title "BetterChat $tag" --notes-file $notesPath --draft=false --prerelease=false
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Host "Updating existing GitHub Release $env:TAG..."
+            gh release upload $env:TAG $installerDestPath $portableDestPath --clobber
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Failed to upload release assets to existing release $env:TAG (exit code $LASTEXITCODE)."
+              exit $LASTEXITCODE
+            }
+            gh release edit $env:TAG --title "BetterChat $env:TAG" --notes-file $notesPath --draft=false --prerelease=false
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Failed to update release metadata for $env:TAG (exit code $LASTEXITCODE)."
+              exit $LASTEXITCODE
+            }
           } else {
             $prevErrorAction = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
-            git ls-remote --exit-code --tags origin "refs/tags/$tag" 2>$null | Out-Null
-            $tagExists = ($LASTEXITCODE -eq 0)
+            $tagOutput = (gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$env:TAG" 2>&1) | Out-String
+            $tagExit = $LASTEXITCODE
             $ErrorActionPreference = $prevErrorAction
 
-            if ($tagExists) {
-              Write-Host "Tag $tag already exists without a release; creating release on existing tag..."
-              gh release create $tag $assets --title "BetterChat $tag" --notes-file $notesPath --draft=false --prerelease=false
+            if ($tagExit -eq 0) {
+              Write-Host "Tag $env:TAG already exists without a release; creating release on existing tag..."
+              gh release create $env:TAG $installerDestPath $portableDestPath --title "BetterChat $env:TAG" --notes-file $notesPath --draft=false --prerelease=false
+            } elseif ($tagOutput -match 'Not Found|404') {
+              Write-Host "Creating new GitHub Release $env:TAG on commit $env:GITHUB_SHA..."
+              gh release create $env:TAG $installerDestPath $portableDestPath --title "BetterChat $env:TAG" --notes-file $notesPath --draft=false --prerelease=false --target "$env:GITHUB_SHA"
             } else {
-              Write-Host "Creating new GitHub Release $tag on commit ${{ github.sha }}..."
-              gh release create $tag $assets --title "BetterChat $tag" --notes-file $notesPath --draft=false --prerelease=false --target "${{ github.sha }}"
+              Write-Host "Unexpected error checking tag $env:TAG via gh api: $tagOutput"
+              exit 1
             }
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Failed to create GitHub Release $env:TAG (exit code $LASTEXITCODE). Verify repository Actions workflow permissions allow read and write."
+              exit $LASTEXITCODE
+            }
           }
 
-          $releaseUrl = "https://github.com/${{ github.repository }}/releases/tag/$tag"
+          $releaseUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$env:TAG"
           Write-Host "Published release: $releaseUrl"
           "## Published GitHub Release" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
           "Public download page: $releaseUrl" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8

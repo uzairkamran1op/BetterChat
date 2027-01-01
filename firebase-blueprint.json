@@ -32,6 +32,8 @@
         "emailVerified": { "type": "boolean" },
         "blockedUserIds": { "type": "array" },
         "welcomeShown": { "type": "boolean" },
+        "welcomeAnnouncementSeen": { "type": "boolean" },
+        "welcomeAnnouncementSeenAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

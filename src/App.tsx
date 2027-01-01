@@ -62,11 +62,12 @@ function BetterChatRouter() {
   return (
     <>
       <MainWorkspace />
-      {showWelcome && profile && (
+      {profile && (
         <WelcomeModal
-          profile={profile}
+          isOpen={showWelcome}
+          userId={profile.uid}
           soundEnabled={settings.startupSound}
-          onContinue={() => void dismissWelcome()}
+          onClose={() => void dismissWelcome()}
         />
       )}
     </>

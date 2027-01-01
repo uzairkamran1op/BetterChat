@@ -39,6 +39,8 @@ export interface PrivateAccount {
   emailVerified: boolean;
   blockedUserIds?: string[];
   welcomeShown?: boolean;
+  welcomeAnnouncementSeen?: boolean;
+  welcomeAnnouncementSeenAt?: Timestamp | null;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }

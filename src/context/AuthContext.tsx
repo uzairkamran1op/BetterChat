@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -124,6 +125,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [deviceKeys, setDeviceKeys] = useState<StoredDeviceKeyBundle | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
   const [showWelcome, setShowWelcome] = useState(false);
+  const dismissedWelcomeUidsRef = useRef<Set<string>>(new Set());
 
   // Sync theme, accent, font size, reduced motion directly to <html>
   useEffect(() => {
@@ -189,7 +191,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (snap.exists()) {
           const data = snap.data() as PrivateAccount;
           setPrivateAccount(data);
-          if (user.emailVerified && data.welcomeShown === false) {
+          if (data.welcomeAnnouncementSeen === true) {
+            setShowWelcome(false);
+          } else if (user.emailVerified && !dismissedWelcomeUidsRef.current.has(uid)) {
             setShowWelcome(true);
           }
         } else {
@@ -363,6 +367,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         emailVerified: firebaseUser.emailVerified,
         blockedUserIds: [],
         welcomeShown: !markWelcomePending,
+        welcomeAnnouncementSeen: !markWelcomePending,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -444,7 +449,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } catch {
         // private account doc may be created during onboarding
       }
-      if (privateAccount && privateAccount.welcomeShown === false) {
+      if (
+        privateAccount &&
+        privateAccount.welcomeAnnouncementSeen !== true &&
+        !dismissedWelcomeUidsRef.current.has(updatedUser.uid)
+      ) {
         setShowWelcome(true);
       }
       return true;
@@ -469,21 +478,40 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         auth.currentUser.photoURL || undefined,
         true,
       );
-      setShowWelcome(true);
+      if (!dismissedWelcomeUidsRef.current.has(auth.currentUser.uid)) {
+        setShowWelcome(true);
+      }
     },
     [checkUsernameAvailable, createProfileDocuments],
   );
 
   const dismissWelcome = useCallback(async () => {
+    const uid = auth.currentUser?.uid;
+    if (uid) {
+      dismissedWelcomeUidsRef.current.add(uid);
+    }
     setShowWelcome(false);
-    if (!auth.currentUser) return;
-    try {
-      await updateDoc(doc(db, 'users', auth.currentUser.uid, 'private', 'account'), {
+    if (!uid) return;
+
+    const persistSeen = async () => {
+      await updateDoc(doc(db, 'users', uid, 'private', 'account'), {
         welcomeShown: true,
+        welcomeAnnouncementSeen: true,
+        welcomeAnnouncementSeenAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-    } catch {
-      // safe no-op
+    };
+
+    try {
+      await persistSeen();
+    } catch (firstError) {
+      console.error('Failed to persist welcome announcement status, retrying once:', firstError);
+      try {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 600));
+        await persistSeen();
+      } catch (retryError) {
+        console.error('Retry failed for persisting welcome announcement status:', retryError);
+      }
     }
   }, []);
 
@@ -629,6 +657,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await deleteDoc(doc(db, 'users', uid, 'settings', 'preferences')).catch(() => {});
     await deleteDoc(doc(db, 'presence', uid)).catch(() => {});
     await deleteDoc(doc(db, 'users', uid)).catch(() => {});
+    dismissedWelcomeUidsRef.current.delete(uid);
     clearE2eeSessionCaches();
     await deleteUser(currentUser);
   }, [profile]);
