@@ -1,0 +1,41 @@
+{
+  "appId": "com.uzair.betterchat",
+  "productName": "BetterChat",
+  "copyright": "Copyright © BetterChat — Made by Uzair",
+  "directories": {
+    "output": "release"
+  },
+  "files": [
+    "dist/**/*",
+    "electron/**/*",
+    "firebase-applet-config.json",
+    "package.json",
+    "!**/.env*",
+    "!**/*.map",
+    "!**/*.log"
+  ],
+  "win": {
+    "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      },
+      {
+        "target": "portable",
+        "arch": ["x64"]
+      }
+    ],
+    "artifactName": "BetterChat-${version}-${arch}.${ext}"
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "BetterChat",
+    "artifactName": "BetterChat-${version}-${arch}.${ext}"
+  },
+  "portable": {
+    "artifactName": "BetterChat-Portable-${version}.exe"
+  }
+}

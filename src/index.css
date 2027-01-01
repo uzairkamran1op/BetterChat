@@ -1,0 +1,197 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root {
+  --bc-canvas: #fafafa;
+  --bc-surface: #ffffff;
+  --bc-surface-muted: #f2f2f5;
+  --bc-border: #e4e4e8;
+  --bc-text: #0b0b0d;
+  --bc-text-secondary: #5c5c66;
+  --bc-text-muted: #84848e;
+  --bc-accent: #0b0b0d;
+  --bc-accent-fg: #ffffff;
+  --bc-accent-soft: rgba(11, 11, 13, 0.08);
+  --bc-font-scale: 1;
+}
+
+.dark {
+  --bc-canvas: #08080a;
+  --bc-surface: #101013;
+  --bc-surface-muted: #17171c;
+  --bc-border: #232329;
+  --bc-text: #f4f4f6;
+  --bc-text-secondary: #a0a0ab;
+  --bc-text-muted: #6c6c77;
+  --bc-accent: #ffffff;
+  --bc-accent-fg: #08080a;
+  --bc-accent-soft: rgba(255, 255, 255, 0.1);
+}
+
+/* User-selectable restrained accent palettes */
+[data-accent="slate"] {
+  --bc-accent: #64748b;
+  --bc-accent-fg: #ffffff;
+  --bc-accent-soft: rgba(100, 116, 139, 0.16);
+}
+.dark[data-accent="slate"] {
+  --bc-accent: #cbd5e1;
+  --bc-accent-fg: #08080a;
+  --bc-accent-soft: rgba(203, 213, 225, 0.14);
+}
+
+[data-accent="emerald"] {
+  --bc-accent: #059669;
+  --bc-accent-fg: #ffffff;
+  --bc-accent-soft: rgba(5, 150, 105, 0.14);
+}
+.dark[data-accent="emerald"] {
+  --bc-accent: #34d399;
+  --bc-accent-fg: #062118;
+  --bc-accent-soft: rgba(52, 211, 153, 0.14);
+}
+
+[data-accent="cobalt"] {
+  --bc-accent: #2563eb;
+  --bc-accent-fg: #ffffff;
+  --bc-accent-soft: rgba(37, 99, 235, 0.14);
+}
+.dark[data-accent="cobalt"] {
+  --bc-accent: #60a5fa;
+  --bc-accent-fg: #07162e;
+  --bc-accent-soft: rgba(96, 165, 250, 0.14);
+}
+
+[data-accent="amber"] {
+  --bc-accent: #b45309;
+  --bc-accent-fg: #ffffff;
+  --bc-accent-soft: rgba(180, 83, 9, 0.14);
+}
+.dark[data-accent="amber"] {
+  --bc-accent: #f59e0b;
+  --bc-accent-fg: #1c1002;
+  --bc-accent-soft: rgba(245, 158, 11, 0.14);
+}
+
+html {
+  font-family: var(--font-sans);
+  font-size: calc(16px * var(--bc-font-scale));
+  background-color: var(--bc-canvas);
+  color: var(--bc-text);
+}
+
+h1, h2, h3, h4, .font-display {
+  font-family: var(--font-display);
+}
+
+/* Custom subtle scrollbars for desktop feel */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 140, 0.25);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 128, 140, 0.42);
+}
+
+/* Compositor-only animations */
+@keyframes bc-stroke-draw {
+  from {
+    stroke-dashoffset: 420;
+    opacity: 0.25;
+  }
+  to {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+@keyframes bc-fade-rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes bc-logo-settle {
+  0% {
+    opacity: 0;
+    transform: scale(0.88);
+  }
+  60% {
+    opacity: 1;
+    transform: scale(1.02);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes bc-progress-sweep {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.bc-animate-stroke {
+  stroke-dasharray: 420;
+  animation: bc-stroke-draw 1.15s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.bc-animate-settle {
+  animation: bc-logo-settle 0.9s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.bc-animate-rise {
+  animation: bc-fade-rise 0.65s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.bc-animate-sweep {
+  transform-origin: left center;
+  animation: bc-progress-sweep 1.8s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Reduced motion compliance */
+.reduced-motion *,
+.reduced-motion *::before,
+.reduced-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* App desktop drag region styling placeholder for Electron builds */
+.bc-titlebar-drag {
+  -webkit-app-region: drag;
+}
+.bc-titlebar-nodrag {
+  -webkit-app-region: no-drag;
+}

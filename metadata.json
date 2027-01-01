@@ -1,0 +1,6 @@
+{
+  "name": "BetterChat",
+  "description": "BetterChat — Made by Uzair. A next-generation encrypted communication platform for direct messages, friends, groups, servers, and real-time voice and video calls.",
+  "requestFramePermissions": ["camera", "microphone", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

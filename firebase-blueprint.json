@@ -1,0 +1,342 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public profile record for a BetterChat user (strictly excludes email and private keys).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-zA-Z0-9_]+$" },
+        "usernameLower": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-z0-9_]+$" },
+        "avatarUrl": { "type": "string", "maxLength": 1000 },
+        "bannerUrl": { "type": "string", "maxLength": 1000 },
+        "about": { "type": "string", "maxLength": 400 },
+        "customStatus": { "type": "string", "maxLength": 80 },
+        "statusVisibility": { "type": "string", "enum": ["online", "idle", "dnd", "invisible"] },
+        "publicIdentityKey": { "type": "string", "maxLength": 500 },
+        "publicSigningKey": { "type": "string", "maxLength": 500 },
+        "keyFingerprint": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "fullName", "username", "usernameLower", "createdAt", "updatedAt"]
+    },
+    "PrivateAccount": {
+      "title": "PrivateAccount",
+      "description": "Owner-only PII record containing email and blocklist.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 180 },
+        "emailVerified": { "type": "boolean" },
+        "blockedUserIds": { "type": "array" },
+        "welcomeShown": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "emailVerified", "createdAt", "updatedAt"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Owner-only appearance, privacy, notification, and accessibility settings.",
+      "type": "object",
+      "properties": {
+        "theme": { "type": "string", "enum": ["dark", "light"] },
+        "accent": { "type": "string", "enum": ["mono", "slate", "emerald", "cobalt", "amber"] },
+        "fontSize": { "type": "string", "enum": ["compact", "default", "large"] },
+        "startupAnimation": { "type": "boolean" },
+        "startupSound": { "type": "boolean" },
+        "reducedMotion": { "type": "boolean" },
+        "notificationSounds": { "type": "boolean" },
+        "messageNotifications": { "type": "boolean" },
+        "friendNotifications": { "type": "boolean" },
+        "callNotifications": { "type": "boolean" },
+        "readReceipts": { "type": "boolean" },
+        "showOnlineStatus": { "type": "boolean" },
+        "showLastSeen": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["theme", "accent", "fontSize", "updatedAt"]
+    },
+    "DeviceRecord": {
+      "title": "DeviceRecord",
+      "description": "Registered client device public key entry (never stores private keys).",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "platform": { "type": "string", "enum": ["windows", "android", "web"] },
+        "publicIdentityKey": { "type": "string", "maxLength": 500 },
+        "publicSigningKey": { "type": "string", "maxLength": 500 },
+        "fingerprint": { "type": "string", "maxLength": 128 },
+        "revoked": { "type": "boolean" },
+        "lastActiveAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["deviceId", "uid", "label", "platform", "createdAt", "lastActiveAt"]
+    },
+    "UsernameClaim": {
+      "title": "UsernameClaim",
+      "description": "Atomic unique username index mapping lowercase username to UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-zA-Z0-9_]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "createdAt"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Pending or resolved friend request between two users.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "toUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "declined", "cancelled"] },
+        "note": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "toUid", "status", "createdAt", "updatedAt"]
+    },
+    "Friendship": {
+      "title": "Friendship",
+      "description": "Confirmed bidirectional friendship edge between two users.",
+      "type": "object",
+      "properties": {
+        "userA": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userB": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "participants": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userA", "userB", "participants", "createdAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Direct 1-to-1 encrypted conversation metadata.",
+      "type": "object",
+      "properties": {
+        "participants": { "type": "array" },
+        "type": { "type": "string", "enum": ["direct"] },
+        "e2eeEnabled": { "type": "boolean" },
+        "lastMessagePreview": { "type": "string", "maxLength": 200 },
+        "lastSenderId": { "type": "string", "maxLength": 128 },
+        "pinnedMessageId": { "type": "string", "maxLength": 128 },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["participants", "type", "e2eeEnabled", "createdAt", "updatedAt"]
+    },
+    "DirectMessage": {
+      "title": "DirectMessage",
+      "description": "Encrypted or plaintext direct message stored inside a conversation.",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "isEncrypted": { "type": "boolean" },
+        "ciphertext": { "type": "string", "maxLength": 16000 },
+        "iv": { "type": "string", "maxLength": 128 },
+        "senderEphemeralPubKey": { "type": "string", "maxLength": 500 },
+        "signature": { "type": "string", "maxLength": 500 },
+        "senderCiphertext": { "type": "string", "maxLength": 16000 },
+        "senderIv": { "type": "string", "maxLength": 128 },
+        "plaintext": { "type": "string", "maxLength": 4000 },
+        "replyToId": { "type": "string", "maxLength": 128 },
+        "deleted": { "type": "boolean" },
+        "pinned": { "type": "boolean" },
+        "edited": { "type": "boolean" },
+        "reactions": { "type": "object" },
+        "readBy": { "type": "array" },
+        "attachment": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderId", "isEncrypted", "deleted", "createdAt", "updatedAt"]
+    },
+    "Group": {
+      "title": "Group",
+      "description": "Multi-member private group chat.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 300 },
+        "iconUrl": { "type": "string", "maxLength": 1000 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "memberCount": { "type": "number" },
+        "lastMessagePreview": { "type": "string", "maxLength": 200 },
+        "lastSenderId": { "type": "string", "maxLength": 128 },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "ownerId", "createdAt", "updatedAt"]
+    },
+    "GroupMember": {
+      "title": "GroupMember",
+      "description": "Membership record for a group chat.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "role": { "type": "string", "enum": ["owner", "admin", "member"] },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "role", "joinedAt"]
+    },
+    "Server": {
+      "title": "Server",
+      "description": "Community server with channels, categories, roles, and invite code.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 400 },
+        "iconUrl": { "type": "string", "maxLength": 1000 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "inviteCode": { "type": "string", "minLength": 6, "maxLength": 16, "pattern": "^[a-zA-Z0-9\\-]+$" },
+        "isPublic": { "type": "boolean" },
+        "memberCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "ownerId", "inviteCode", "createdAt", "updatedAt"]
+    },
+    "ServerMember": {
+      "title": "ServerMember",
+      "description": "Server membership and role record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "role": { "type": "string", "enum": ["owner", "admin", "moderator", "member"] },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "role", "joinedAt"]
+    },
+    "Channel": {
+      "title": "Channel",
+      "description": "Text, voice, or announcement channel within a server.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "type": { "type": "string", "enum": ["text", "voice", "announcement"] },
+        "category": { "type": "string", "maxLength": 50 },
+        "topic": { "type": "string", "maxLength": 200 },
+        "order": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "type", "createdAt"]
+    },
+    "SharedMessage": {
+      "title": "SharedMessage",
+      "description": "Message inside a group chat or server channel.",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "text": { "type": "string", "maxLength": 4000 },
+        "replyToId": { "type": "string", "maxLength": 128 },
+        "mentions": { "type": "array" },
+        "reactions": { "type": "object" },
+        "attachment": { "type": "object" },
+        "edited": { "type": "boolean" },
+        "deleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderId", "deleted", "createdAt", "updatedAt"]
+    },
+    "ServerInvite": {
+      "title": "ServerInvite",
+      "description": "Lookup index for server invite codes.",
+      "type": "object",
+      "properties": {
+        "serverId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "serverName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["serverId", "serverName", "createdBy", "createdAt"]
+    },
+    "CallSession": {
+      "title": "CallSession",
+      "description": "WebRTC signaling document for voice and video calls.",
+      "type": "object",
+      "properties": {
+        "callerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "calleeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "participants": { "type": "array" },
+        "mode": { "type": "string", "enum": ["audio", "video"] },
+        "status": { "type": "string", "enum": ["ringing", "active", "declined", "ended", "missed"] },
+        "offer": { "type": "string", "maxLength": 24000 },
+        "answer": { "type": "string", "maxLength": 24000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["callerId", "calleeId", "participants", "mode", "status", "createdAt", "updatedAt"]
+    },
+    "IceCandidate": {
+      "title": "IceCandidate",
+      "description": "WebRTC ICE candidate exchanged inside a call session.",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "candidate": { "type": "string", "maxLength": 4000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderId", "candidate", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "User notification entry.",
+      "type": "object",
+      "properties": {
+        "recipientUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "type": { "type": "string", "enum": ["message", "friend_request", "friend_accepted", "group_invite", "server_invite", "mention", "call_incoming", "call_missed"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "body": { "type": "string", "maxLength": 300 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["recipientUid", "actorUid", "type", "title", "read", "createdAt"]
+    },
+    "Presence": {
+      "title": "Presence",
+      "description": "Live user online presence status.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "state": { "type": "string", "enum": ["online", "idle", "dnd", "offline"] },
+        "customStatus": { "type": "string", "maxLength": 80 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "state", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "Public profile directory (no PII)." },
+    "/users/{userId}/private/account": { "schema": { "$ref": "#/entities/PrivateAccount" }, "description": "Owner-only PII record." },
+    "/users/{userId}/settings/preferences": { "schema": { "$ref": "#/entities/UserSettings" }, "description": "Owner-only preferences." },
+    "/users/{userId}/devices/{deviceId}": { "schema": { "$ref": "#/entities/DeviceRecord" }, "description": "Public device identity keys." },
+    "/usernames/{usernameLower}": { "schema": { "$ref": "#/entities/UsernameClaim" }, "description": "Atomic unique username registry." },
+    "/friendRequests/{requestId}": { "schema": { "$ref": "#/entities/FriendRequest" }, "description": "Friend request documents." },
+    "/friendships/{friendshipId}": { "schema": { "$ref": "#/entities/Friendship" }, "description": "Confirmed friendships." },
+    "/conversations/{conversationId}": { "schema": { "$ref": "#/entities/Conversation" }, "description": "Direct conversation records." },
+    "/conversations/{conversationId}/messages/{messageId}": { "schema": { "$ref": "#/entities/DirectMessage" }, "description": "Direct messages (E2EE payloads)." },
+    "/conversations/{conversationId}/typing/{userId}": { "schema": "TypingIndicator", "description": "Live typing indicator state." },
+    "/groups/{groupId}": { "schema": { "$ref": "#/entities/Group" }, "description": "Group chat metadata." },
+    "/groups/{groupId}/members/{userId}": { "schema": { "$ref": "#/entities/GroupMember" }, "description": "Group membership subcollection." },
+    "/groups/{groupId}/messages/{messageId}": { "schema": { "$ref": "#/entities/SharedMessage" }, "description": "Group messages." },
+    "/servers/{serverId}": { "schema": { "$ref": "#/entities/Server" }, "description": "Community server metadata." },
+    "/servers/{serverId}/members/{userId}": { "schema": { "$ref": "#/entities/ServerMember" }, "description": "Server membership and roles." },
+    "/servers/{serverId}/channels/{channelId}": { "schema": { "$ref": "#/entities/Channel" }, "description": "Server channels." },
+    "/servers/{serverId}/channels/{channelId}/messages/{messageId}": { "schema": { "$ref": "#/entities/SharedMessage" }, "description": "Channel messages." },
+    "/serverInvites/{inviteCode}": { "schema": { "$ref": "#/entities/ServerInvite" }, "description": "Server invite lookup index." },
+    "/calls/{callId}": { "schema": { "$ref": "#/entities/CallSession" }, "description": "WebRTC signaling sessions." },
+    "/calls/{callId}/candidates/{candidateId}": { "schema": { "$ref": "#/entities/IceCandidate" }, "description": "WebRTC ICE candidates." },
+    "/notifications/{notificationId}": { "schema": { "$ref": "#/entities/Notification" }, "description": "User notifications." },
+    "/presence/{userId}": { "schema": { "$ref": "#/entities/Presence" }, "description": "User online presence." }
+  }
+}

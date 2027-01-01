@@ -1,0 +1,34 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidSize(maxBytes) {
+      return request.resource.size < maxBytes;
+    }
+
+    match /users/{uid}/{allPaths=**} {
+      allow read: if request.auth != null;
+      allow write: if isSignedIn() && request.auth.uid == uid && isValidSize(8 * 1024 * 1024)
+        && request.resource.contentType.matches('image/.*');
+    }
+
+    match /groups/{groupId}/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && isValidSize(15 * 1024 * 1024);
+    }
+
+    match /servers/{serverId}/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && isValidSize(15 * 1024 * 1024);
+    }
+
+    match /encrypted_attachments/{conversationId}/{fileId} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && isValidSize(20 * 1024 * 1024);
+    }
+  }
+}

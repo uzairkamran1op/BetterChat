@@ -1,0 +1,127 @@
+name: Build BetterChat Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-exe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Compile Windows Installers (x64)
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies cleanly with npm ci
+        run: npm ci --legacy-peer-deps
+
+      - name: Configure and validate Firebase client config securely
+        shell: pwsh
+        env:
+          FIREBASE_CONFIG_JSON: ${{ secrets.FIREBASE_CONFIG_JSON }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:FIREBASE_CONFIG_JSON)) {
+            $env:FIREBASE_CONFIG_JSON | Set-Content -Path "firebase-applet-config.json" -Encoding UTF8
+            Write-Host "Loaded firebase-applet-config.json from GitHub Actions secret."
+          } elseif (-not (Test-Path "firebase-applet-config.json")) {
+            Write-Error "Missing firebase-applet-config.json. Add it to the repository or set the FIREBASE_CONFIG_JSON repository secret."
+            exit 1
+          } else {
+            Write-Host "Using repository firebase-applet-config.json (public Firebase client config)."
+          }
+
+          $cfg = Get-Content "firebase-applet-config.json" -Raw | ConvertFrom-Json
+          foreach ($field in @('apiKey', 'authDomain', 'projectId', 'appId', 'firestoreDatabaseId')) {
+            if ([string]::IsNullOrWhiteSpace($cfg.$field)) {
+              Write-Error "firebase-applet-config.json is missing required field: $field"
+              exit 1
+            }
+          }
+          Write-Host "Firebase configuration validated for project: $($cfg.projectId)"
+
+      - name: Ensure no .env secrets are staged for bundling
+        shell: pwsh
+        run: |
+          $envFiles = Get-ChildItem -Path . -Filter ".env*" -File | Where-Object { $_.Name -ne ".env.example" }
+          if ($envFiles.Count -gt 0) {
+            Write-Error "Unexpected .env files found in runner workspace: $($envFiles.Name -join ', ')"
+            exit 1
+          }
+          Write-Host "No private .env files found."
+
+      - name: Type-check application
+        run: npm run lint
+
+      - name: Build production Electron web bundle
+        run: npm run build:electron
+
+      - name: Install Electron and electron-builder
+        run: npm install --no-save --legacy-peer-deps electron electron-builder
+
+      - name: Package Windows NSIS and Portable EXE installers
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npx electron-builder --win nsis portable --x64 --config electron-builder.json --publish never
+
+      - name: Verify both EXE installers exist and have non-zero size
+        shell: pwsh
+        run: |
+          $expected = @(
+            "release/BetterChat-1.0.0-x64.exe",
+            "release/BetterChat-Portable-1.0.0.exe"
+          )
+
+          "## BetterChat Windows EXE Build Verification" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
+          "| Artifact | Size (Bytes) | Size (MB) |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
+          "| --- | ---: | ---: |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
+
+          foreach ($file in $expected) {
+            if (-not (Test-Path $file)) {
+              Write-Error "Expected installer was not generated: $file"
+              Write-Host "Contents of release/:"
+              Get-ChildItem -Path "release" -ErrorAction SilentlyContinue | Format-Table Name, Length
+              exit 1
+            }
+            $item = Get-Item $file
+            if ($item.Length -le 0) {
+              Write-Error "Installer is empty (0 bytes): $file"
+              exit 1
+            }
+            $mb = [math]::Round($item.Length / 1MB, 2)
+            Write-Host "VERIFIED: $($item.Name) — $($item.Length) bytes ($mb MB)"
+            "| $($item.Name) | $($item.Length) | $mb MB |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
+          }
+
+      - name: Upload BetterChat-1.0.0-x64.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BetterChat-1.0.0-x64
+          path: release/BetterChat-1.0.0-x64.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload BetterChat-Portable-1.0.0.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BetterChat-Portable-1.0.0
+          path: release/BetterChat-Portable-1.0.0.exe
+          if-no-files-found: error
+          retention-days: 30
