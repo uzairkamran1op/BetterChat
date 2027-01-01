@@ -31,7 +31,25 @@ jobs:
           cache: npm
 
       - name: Install dependencies cleanly with npm ci
-        run: npm ci --legacy-peer-deps
+        run: npm ci --include=optional --legacy-peer-deps
+
+      - name: Verify Windows x64 optional native binaries were installed
+        shell: pwsh
+        run: |
+          $requiredBins = @(
+            "node_modules/@typescript/typescript-win32-x64",
+            "node_modules/@rolldown/binding-win32-x64-msvc",
+            "node_modules/@tailwindcss/oxide-win32-x64-msvc",
+            "node_modules/lightningcss-win32-x64-msvc",
+            "node_modules/@esbuild/win32-x64"
+          )
+          foreach ($pkg in $requiredBins) {
+            if (-not (Test-Path $pkg)) {
+              Write-Error "Missing Windows x64 optional dependency: $pkg"
+              exit 1
+            }
+            Write-Host "OK: $pkg"
+          }
 
       - name: Configure and validate Firebase client config securely
         shell: pwsh

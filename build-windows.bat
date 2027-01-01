@@ -14,11 +14,11 @@ if %errorlevel% neq 0 (
 )
 
 echo [1/4] Installing project dependencies...
-call npm install --legacy-peer-deps
+call npm ci --include=optional --legacy-peer-deps
 if %errorlevel% neq 0 exit /b 1
 
 echo [2/4] Installing Electron and electron-builder...
-call npm install --save-dev --legacy-peer-deps electron electron-builder
+call npm install --no-save --legacy-peer-deps electron electron-builder
 if %errorlevel% neq 0 exit /b 1
 
 echo [3/4] Building BetterChat bundle...
