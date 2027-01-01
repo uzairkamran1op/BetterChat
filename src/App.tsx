@@ -11,7 +11,9 @@ import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { MainWorkspace } from './components/shell/MainWorkspace';
 import { StartupScreen } from './components/startup/StartupScreen';
 import { WelcomeModal } from './components/startup/WelcomeModal';
+import { UpdateModal } from './components/updater/UpdateModal';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { UpdaterProvider } from './context/UpdaterContext';
 
 function BetterChatRouter() {
   const {
@@ -48,11 +50,21 @@ function BetterChatRouter() {
   }
 
   if (!user) {
-    return <AuthScreen />;
+    return (
+      <>
+        <AuthScreen />
+        <UpdateModal />
+      </>
+    );
   }
 
   if (!user.emailVerified) {
-    return <VerifyEmailScreen />;
+    return (
+      <>
+        <VerifyEmailScreen />
+        <UpdateModal />
+      </>
+    );
   }
 
   if (needsOnboarding) {
@@ -70,6 +82,7 @@ function BetterChatRouter() {
           onClose={() => void dismissWelcome()}
         />
       )}
+      <UpdateModal />
     </>
   );
 }
@@ -77,9 +90,11 @@ function BetterChatRouter() {
 export default function App() {
   return (
     <ErrorBoundary>
-      <AuthProvider>
-        <BetterChatRouter />
-      </AuthProvider>
+      <UpdaterProvider>
+        <AuthProvider>
+          <BetterChatRouter />
+        </AuthProvider>
+      </UpdaterProvider>
     </ErrorBoundary>
   );
 }

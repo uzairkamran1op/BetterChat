@@ -2,16 +2,21 @@ import { useEffect, useState } from 'react';
 import { collection, doc, onSnapshot, query, updateDoc, where } from 'firebase/firestore';
 import {
   Accessibility,
+  ArrowDownToLine,
   Bell,
+  ExternalLink,
   Info,
+  Loader2,
   LogOut,
   Palette,
   RefreshCw,
+  RotateCcw,
   Shield,
   Trash2,
   User,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
+import { useUpdater } from '../../context/UpdaterContext';
 import { db } from '../../lib/firebase';
 import {
   BETTERCHAT_BRAND,
@@ -19,6 +24,7 @@ import {
   type DeviceRecord,
   type FontSizeOption,
 } from '../../types';
+import { formatBytes, formatSpeed } from '../../types/updater';
 import { BetterChatLogo } from '../common/BetterChatLogo';
 
 type SettingsTab =
@@ -28,6 +34,7 @@ type SettingsTab =
   | 'privacy'
   | 'security'
   | 'accessibility'
+  | 'updates'
   | 'about';
 
 export function SettingsView() {
@@ -42,6 +49,15 @@ export function SettingsView() {
     logout,
     deleteMyAccount,
   } = useAuth();
+  const {
+    state: updater,
+    checkForUpdates,
+    downloadUpdate,
+    quitAndInstall,
+    setAutoCheckEnabled,
+    openReleasesPage,
+    openModal: openUpdateModal,
+  } = useUpdater();
 
   const [tab, setTab] = useState<SettingsTab>('appearance');
   const [devices, setDevices] = useState<DeviceRecord[]>([]);
@@ -74,6 +90,7 @@ export function SettingsView() {
     { id: 'privacy', label: 'Privacy', icon: Shield },
     { id: 'security', label: 'Security', icon: Shield },
     { id: 'accessibility', label: 'Accessibility', icon: Accessibility },
+    { id: 'updates', label: 'Updates', icon: ArrowDownToLine },
     { id: 'about', label: 'About', icon: Info },
   ];
 
@@ -418,6 +435,181 @@ export function SettingsView() {
                 checked={settings.reducedMotion}
                 onChange={(v) => void updateUserSettings({ reducedMotion: v })}
               />
+            </div>
+          )}
+
+          {tab === 'updates' && (
+            <div className="rounded-2xl border border-[var(--bc-border)] bg-[var(--bc-surface)] p-6 space-y-6">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div>
+                  <h2 className="font-display text-lg font-semibold">Updates</h2>
+                  <p className="text-xs text-[var(--bc-text-muted)] mt-0.5">
+                    {updater.mode === 'installed'
+                      ? 'Automatic updates via official GitHub Releases.'
+                      : updater.mode === 'portable'
+                        ? 'Portable build — check for new releases and download manually.'
+                        : 'Automatic installation runs in the installed Windows desktop app.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={
+                    updater.status === 'checking' ||
+                    updater.status === 'downloading' ||
+                    updater.status === 'verifying' ||
+                    updater.status === 'installing'
+                  }
+                  onClick={() => void checkForUpdates()}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-medium bg-[var(--bc-accent)] text-[var(--bc-accent-fg)] hover:opacity-90 disabled:opacity-50 transition-opacity cursor-pointer"
+                >
+                  {updater.status === 'checking' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {updater.status === 'checking' ? 'Checking...' : 'Check for Updates'}
+                  </span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="p-4 rounded-xl border border-[var(--bc-border)] bg-[var(--bc-canvas)]">
+                  <p className="text-[11px] text-[var(--bc-text-muted)]">Current version</p>
+                  <p className="font-mono text-sm font-semibold mt-0.5">
+                    v{updater.currentVersion}
+                  </p>
+                </div>
+                <div className="p-4 rounded-xl border border-[var(--bc-border)] bg-[var(--bc-canvas)]">
+                  <p className="text-[11px] text-[var(--bc-text-muted)]">Latest available</p>
+                  <p className="font-mono text-sm font-semibold mt-0.5">
+                    {updater.latestVersion ? `v${updater.latestVersion}` : '—'}
+                  </p>
+                </div>
+                <div className="p-4 rounded-xl border border-[var(--bc-border)] bg-[var(--bc-canvas)]">
+                  <p className="text-[11px] text-[var(--bc-text-muted)]">Status</p>
+                  <p className="text-xs font-medium mt-1">{updater.statusMessage}</p>
+                </div>
+                <div className="p-4 rounded-xl border border-[var(--bc-border)] bg-[var(--bc-canvas)]">
+                  <p className="text-[11px] text-[var(--bc-text-muted)]">Last checked</p>
+                  <p className="text-xs font-mono mt-1">
+                    {updater.lastCheckedAt
+                      ? new Date(updater.lastCheckedAt).toLocaleString()
+                      : 'Never'}
+                  </p>
+                </div>
+              </div>
+
+              {(updater.status === 'downloading' ||
+                updater.status === 'verifying' ||
+                updater.status === 'installing') && (
+                <div className="p-4 rounded-xl border border-[var(--bc-border)] bg-[var(--bc-canvas)] space-y-2.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="inline-flex items-center gap-2 font-medium">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>{updater.statusMessage}</span>
+                    </span>
+                    <span className="font-mono">{updater.percent.toFixed(1)}%</span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-[var(--bc-border)] overflow-hidden">
+                    <div
+                      className="h-full bg-[var(--bc-accent)] rounded-full transition-[width] duration-200 ease-out"
+                      style={{ width: `${Math.max(0, Math.min(100, updater.percent))}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] font-mono text-[var(--bc-text-muted)]">
+                    <span>
+                      {formatBytes(updater.downloadedBytes)}
+                      {updater.downloadSize ? ` / ${formatBytes(updater.downloadSize)}` : ''}
+                    </span>
+                    <span>{formatSpeed(updater.bytesPerSecond)}</span>
+                  </div>
+                </div>
+              )}
+
+              {updater.error && updater.status === 'error' && (
+                <div className="p-3.5 rounded-xl border border-[var(--bc-border)] bg-[var(--bc-canvas)] text-xs text-[var(--bc-text-secondary)]">
+                  {updater.error}
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2.5">
+                {updater.status === 'available' && updater.canAutoUpdate && (
+                  <button
+                    type="button"
+                    onClick={() => void downloadUpdate()}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-medium bg-[var(--bc-accent)] text-[var(--bc-accent-fg)] hover:opacity-90 cursor-pointer"
+                  >
+                    <ArrowDownToLine className="w-3.5 h-3.5" />
+                    <span>
+                      Update Now
+                      {updater.downloadSize ? ` (${formatBytes(updater.downloadSize)})` : ''}
+                    </span>
+                  </button>
+                )}
+
+                {updater.status === 'downloaded' && (
+                  <button
+                    type="button"
+                    onClick={() => void quitAndInstall()}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-medium bg-[var(--bc-accent)] text-[var(--bc-accent-fg)] hover:opacity-90 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Restart &amp; Install</span>
+                  </button>
+                )}
+
+                {(updater.status === 'available' || updater.status === 'downloaded') && (
+                  <button
+                    type="button"
+                    onClick={openUpdateModal}
+                    className="px-4 py-2 rounded-xl text-xs font-medium border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)] cursor-pointer"
+                  >
+                    View Update Details
+                  </button>
+                )}
+
+                {updater.isPackaged ? (
+                  <button
+                    type="button"
+                    onClick={() => void openReleasesPage(updater.releaseUrl)}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-medium border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)] cursor-pointer"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>GitHub Releases</span>
+                  </button>
+                ) : (
+                  <a
+                    href={updater.releaseUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-medium border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)]"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>GitHub Releases</span>
+                  </a>
+                )}
+              </div>
+
+              {updater.releaseNotes && (
+                <div className="space-y-2 pt-2 border-t border-[var(--bc-border)]">
+                  <p className="text-xs font-medium text-[var(--bc-text-secondary)]">
+                    Release notes
+                  </p>
+                  <div className="max-h-48 overflow-y-auto rounded-xl border border-[var(--bc-border)] bg-[var(--bc-canvas)] p-4 text-xs text-[var(--bc-text-secondary)] whitespace-pre-wrap leading-relaxed">
+                    {updater.releaseNotes}
+                  </div>
+                </div>
+              )}
+
+              <div className="pt-2 border-t border-[var(--bc-border)]">
+                <Toggle
+                  label="Check for updates automatically"
+                  desc="Check GitHub Releases once each time BetterChat starts."
+                  checked={updater.autoCheckEnabled}
+                  onChange={(next) => void setAutoCheckEnabled(next)}
+                />
+              </div>
             </div>
           )}
 

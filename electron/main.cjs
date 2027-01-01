@@ -1,7 +1,13 @@
 const { app, BrowserWindow, ipcMain, shell } = require('electron');
 const path = require('path');
+const { BetterChatUpdater } = require('./updater.cjs');
 
 let mainWindow = null;
+let updater = null;
+
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.uzair.betterchat');
+}
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -10,6 +16,7 @@ function createWindow() {
     minWidth: 960,
     minHeight: 640,
     title: 'BetterChat',
+    icon: path.join(__dirname, '../build/icon.ico'),
     frame: false,
     titleBarStyle: 'hidden',
     backgroundColor: '#08080A',
@@ -27,6 +34,11 @@ function createWindow() {
     }
     return { action: 'deny' };
   });
+
+  if (!updater) {
+    updater = new BetterChatUpdater();
+  }
+  updater.init(mainWindow);
 
   const devUrl = process.env.BETTERCHAT_DEV_URL;
   if (devUrl) {
@@ -47,6 +59,21 @@ ipcMain.on('bc:maximize', () => {
   else mainWindow.maximize();
 });
 ipcMain.on('bc:close', () => mainWindow?.close());
+
+ipcMain.handle('bc:updater:get-state', () => {
+  if (!updater) updater = new BetterChatUpdater();
+  return updater.getState();
+});
+ipcMain.handle('bc:updater:check', () => updater?.checkForUpdates());
+ipcMain.handle('bc:updater:startup-check', () => updater?.performStartupCheck());
+ipcMain.handle('bc:updater:download', () => updater?.downloadUpdate());
+ipcMain.handle('bc:updater:install', () => updater?.quitAndInstall());
+ipcMain.handle('bc:updater:set-auto-check', (_event, enabled) =>
+  updater?.setAutoCheckEnabled(Boolean(enabled)),
+);
+ipcMain.handle('bc:updater:open-releases', (_event, url) =>
+  updater?.openReleasesPage(url),
+);
 
 app.whenReady().then(() => {
   createWindow();

@@ -3,11 +3,23 @@
   "productName": "BetterChat",
   "copyright": "Copyright © BetterChat — Made by Uzair",
   "directories": {
-    "output": "release"
+    "output": "release",
+    "buildResources": "build"
   },
+  "publish": [
+    {
+      "provider": "github",
+      "owner": "uzairkamran1op",
+      "repo": "BetterChat",
+      "releaseType": "release",
+      "channel": "latest"
+    }
+  ],
   "files": [
     "dist/**/*",
     "electron/**/*",
+    "build/icon.ico",
+    "build/icon.png",
     "firebase-applet-config.json",
     "package.json",
     "!**/.env*",
@@ -15,6 +27,9 @@
     "!**/*.log"
   ],
   "win": {
+    "icon": "build/icon.ico",
+    "publisherName": "Uzair",
+    "verifyUpdateCodeSignature": false,
     "target": [
       {
         "target": "nsis",
@@ -29,13 +44,22 @@
   },
   "nsis": {
     "oneClick": false,
+    "perMachine": false,
     "allowToChangeInstallationDirectory": true,
     "createDesktopShortcut": true,
     "createStartMenuShortcut": true,
     "shortcutName": "BetterChat",
+    "uninstallDisplayName": "BetterChat",
+    "deleteAppDataOnUninstall": false,
+    "differentialPackage": true,
+    "runAfterFinish": true,
+    "installerIcon": "build/icon.ico",
+    "uninstallerIcon": "build/icon.ico",
+    "installerHeaderIcon": "build/icon.ico",
     "artifactName": "BetterChat-${version}-${arch}.${ext}"
   },
   "portable": {
-    "artifactName": "BetterChat-Portable-${version}.exe"
+    "artifactName": "BetterChat-Portable-${version}.exe",
+    "requestExecutionLevel": "user"
   }
 }
