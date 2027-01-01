@@ -48,12 +48,67 @@ function buildConfigObject(accessKeyId, secretAccessKey, source) {
   };
 }
 
-function readStoredVaultSecrets(app, safeStorage) {
+async function checkSafeStorageAvailable(safeStorage) {
+  if (!safeStorage) return false;
+  if (typeof safeStorage.isAsyncEncryptionAvailable === 'function') {
+    try {
+      const res = await safeStorage.isAsyncEncryptionAvailable();
+      return Boolean(res);
+    } catch {
+      // Fallback to sync check
+    }
+  }
+  if (typeof safeStorage.isEncryptionAvailable === 'function') {
+    return Boolean(safeStorage.isEncryptionAvailable());
+  }
+  return false;
+}
+
+async function safeStorageEncrypt(safeStorage, plainText) {
+  if (!safeStorage) {
+    throw new Error('Electron safeStorage is unavailable');
+  }
+  if (typeof safeStorage.encryptStringAsync === 'function') {
+    try {
+      return await safeStorage.encryptStringAsync(plainText);
+    } catch {
+      // Fallback to sync safeStorage.encryptString
+    }
+  }
+  if (typeof safeStorage.encryptString === 'function') {
+    return safeStorage.encryptString(plainText);
+  }
+  throw new Error('No safeStorage encryption method available');
+}
+
+async function safeStorageDecrypt(safeStorage, encryptedBuf) {
+  if (!safeStorage) {
+    throw new Error('Electron safeStorage is unavailable');
+  }
+  if (typeof safeStorage.decryptStringAsync === 'function') {
+    try {
+      const res = await safeStorage.decryptStringAsync(encryptedBuf);
+      if (res && typeof res === 'object' && 'result' in res) {
+        return res.result;
+      }
+      return String(res);
+    } catch {
+      // Fallback to sync safeStorage.decryptString
+    }
+  }
+  if (typeof safeStorage.decryptString === 'function') {
+    return safeStorage.decryptString(encryptedBuf);
+  }
+  throw new Error('No safeStorage decryption method available');
+}
+
+async function readStoredVaultSecrets(app, safeStorage) {
   const vaultPath = getVaultPath(app);
   if (!vaultPath || !fs.existsSync(vaultPath)) {
     return null;
   }
-  if (!safeStorage || !safeStorage.isEncryptionAvailable()) {
+  const available = await checkSafeStorageAvailable(safeStorage);
+  if (!available) {
     const err = new Error(
       'Windows DPAPI / Electron safeStorage is unavailable on this system to decrypt saved Altare U3 credentials. [desktop/safestorage-unavailable]',
     );
@@ -62,7 +117,7 @@ function readStoredVaultSecrets(app, safeStorage) {
   }
 
   const encryptedBuf = fs.readFileSync(vaultPath);
-  const decryptedJson = safeStorage.decryptString(encryptedBuf);
+  const decryptedJson = await safeStorageDecrypt(safeStorage, encryptedBuf);
   const parsed = JSON.parse(decryptedJson);
   const accessKeyId = cleanVal(parsed?.accessKeyId).replace(/\s+/g, '');
   const secretAccessKey = cleanVal(parsed?.secretAccessKey).replace(/\s+/g, '');
@@ -72,14 +127,14 @@ function readStoredVaultSecrets(app, safeStorage) {
   return { accessKeyId, secretAccessKey };
 }
 
-function tryGetDesktopS3Config(app, safeStorage) {
+async function tryGetDesktopS3Config(app, safeStorage) {
   const envAccess = cleanVal(process.env.ALTARE_S3_ACCESS_KEY_ID || '').replace(/\s+/g, '');
   const envSecret = cleanVal(process.env.ALTARE_S3_SECRET_ACCESS_KEY || '').replace(/\s+/g, '');
   if (envAccess && envSecret) {
     return buildConfigObject(envAccess, envSecret, 'env');
   }
 
-  const vault = readStoredVaultSecrets(app, safeStorage);
+  const vault = await readStoredVaultSecrets(app, safeStorage);
   if (vault) {
     return buildConfigObject(vault.accessKeyId, vault.secretAccessKey, 'safeStorage');
   }
@@ -87,8 +142,8 @@ function tryGetDesktopS3Config(app, safeStorage) {
   return null;
 }
 
-function readDesktopS3Config(app, safeStorage) {
-  const cfg = tryGetDesktopS3Config(app, safeStorage);
+async function readDesktopS3Config(app, safeStorage) {
+  const cfg = await tryGetDesktopS3Config(app, safeStorage);
   if (!cfg) {
     const err = new Error(
       'Altare U3 storage credentials are not configured on this Windows device. Open BetterChat Storage Setup to configure your Access Key ID and Secret Access Key. [desktop/s3-not-configured]',
@@ -99,18 +154,18 @@ function readDesktopS3Config(app, safeStorage) {
   return cfg;
 }
 
-function getDesktopS3Status(app, safeStorage) {
+async function getDesktopS3Status(app, safeStorage) {
   const endpointRaw = cleanVal(process.env.ALTARE_S3_ENDPOINT || FIXED_ENDPOINT).replace(/\/+$/, '');
   const region = cleanVal(process.env.ALTARE_S3_REGION || FIXED_REGION);
   const bucket = cleanVal(process.env.ALTARE_S3_BUCKET || FIXED_BUCKET);
-  const encryptionAvailable = Boolean(safeStorage && safeStorage.isEncryptionAvailable());
+  const encryptionAvailable = await checkSafeStorageAvailable(safeStorage);
 
   let source = 'none';
   let configured = false;
   let error = null;
 
   try {
-    const cfg = tryGetDesktopS3Config(app, safeStorage);
+    const cfg = await tryGetDesktopS3Config(app, safeStorage);
     if (cfg) {
       configured = true;
       source = cfg.source;
@@ -385,7 +440,8 @@ async function testS3ConnectionWithConfig(cfg) {
 }
 
 async function saveCredentials(app, safeStorage, payload) {
-  if (!safeStorage || !safeStorage.isEncryptionAvailable()) {
+  const available = await checkSafeStorageAvailable(safeStorage);
+  if (!available) {
     throw new Error(
       'Windows DPAPI / Electron safeStorage is unavailable on this device. Refusing to store credentials without OS encryption. [desktop/safestorage-unavailable]',
     );
@@ -403,7 +459,7 @@ async function saveCredentials(app, safeStorage, payload) {
     return {
       ok: false,
       connection: testResult,
-      status: getDesktopS3Status(app, safeStorage),
+      status: await getDesktopS3Status(app, safeStorage),
     };
   }
 
@@ -413,7 +469,8 @@ async function saveCredentials(app, safeStorage, payload) {
     fs.mkdirSync(vaultDir, { recursive: true });
   }
 
-  const encrypted = safeStorage.encryptString(
+  const encrypted = await safeStorageEncrypt(
+    safeStorage,
     JSON.stringify({ accessKeyId, secretAccessKey }),
   );
   fs.writeFileSync(vaultPath, encrypted, { mode: 0o600 });
@@ -421,16 +478,16 @@ async function saveCredentials(app, safeStorage, payload) {
   return {
     ok: true,
     connection: testResult,
-    status: getDesktopS3Status(app, safeStorage),
+    status: await getDesktopS3Status(app, safeStorage),
   };
 }
 
-function clearCredentials(app, safeStorage) {
+async function clearCredentials(app, safeStorage) {
   const vaultPath = getVaultPath(app);
   if (vaultPath && fs.existsSync(vaultPath)) {
     fs.unlinkSync(vaultPath);
   }
-  return getDesktopS3Status(app, safeStorage);
+  return await getDesktopS3Status(app, safeStorage);
 }
 
 function uploadDirect(cfg, params, onProgress) {
@@ -586,7 +643,7 @@ function registerDesktopS3Handlers(app, ipcMain, safeStorageArg) {
       return testS3ConnectionWithConfig(buildConfigObject(accessKeyId, secretAccessKey, 'candidate'));
     }
 
-    const cfg = tryGetDesktopS3Config(app, safeStorage);
+    const cfg = await tryGetDesktopS3Config(app, safeStorage);
     if (!cfg) {
       return {
         ok: false,
@@ -605,7 +662,7 @@ function registerDesktopS3Handlers(app, ipcMain, safeStorageArg) {
   ipcMain.handle('bc:s3:clear-credentials', () => clearCredentials(app, safeStorage));
 
   ipcMain.handle('bc:s3:upload', async (event, payload) => {
-    const cfg = readDesktopS3Config(app, safeStorage);
+    const cfg = await readDesktopS3Config(app, safeStorage);
     return uploadDirect(cfg, payload, (bytesTransferred, totalBytes) => {
       try {
         event.sender.send('bc:s3:upload-progress', {
@@ -628,20 +685,20 @@ function registerDesktopS3Handlers(app, ipcMain, safeStorageArg) {
     return false;
   });
 
-  ipcMain.handle('bc:s3:presign-download', (_event, storageKey) => {
-    const cfg = readDesktopS3Config(app, safeStorage);
+  ipcMain.handle('bc:s3:presign-download', async (_event, storageKey) => {
+    const cfg = await readDesktopS3Config(app, safeStorage);
     const key = validateSafeKey(storageKey);
     return createPresignedGetUrl(cfg, key, 120);
   });
 
   ipcMain.handle('bc:s3:download', async (_event, storageKey) => {
-    const cfg = readDesktopS3Config(app, safeStorage);
+    const cfg = await readDesktopS3Config(app, safeStorage);
     const data = await sendSignedRequest(cfg, 'GET', storageKey);
     return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   });
 
   ipcMain.handle('bc:s3:delete', async (_event, storageKey) => {
-    const cfg = readDesktopS3Config(app, safeStorage);
+    const cfg = await readDesktopS3Config(app, safeStorage);
     await sendSignedRequest(cfg, 'DELETE', storageKey);
     return true;
   });

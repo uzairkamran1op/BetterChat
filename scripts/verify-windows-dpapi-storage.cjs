@@ -14,6 +14,23 @@ if (process.platform !== 'win32' && !process.argv.includes('--allow-non-win')) {
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bc-win-dpapi-verify-'));
 app.setPath('userData', tmpDir);
 
+async function safeRemoveDir(dirPath, maxAttempts = 10, delayMs = 200) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      if (fs.existsSync(dirPath)) {
+        fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      }
+      return;
+    } catch (err) {
+      if (attempt === maxAttempts) {
+        console.warn(`[Cleanup Warning] Non-fatal: temporary directory ${dirPath} could not be completely removed (${err.message}).`);
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
 async function runVerification() {
   const prevEndpoint = process.env.ALTARE_S3_ENDPOINT;
   const prevAk = process.env.ALTARE_S3_ACCESS_KEY_ID;
@@ -79,23 +96,39 @@ async function runVerification() {
     res.end();
   });
 
+  let exitCode = 1;
   try {
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const port = server.address().port;
     process.env.ALTARE_S3_ENDPOINT = `http://127.0.0.1:${port}`;
 
     // 1. Assert Windows DPAPI safeStorage is actually available
+    const encryptionAvailable =
+      typeof safeStorage.isAsyncEncryptionAvailable === 'function'
+        ? await safeStorage.isAsyncEncryptionAvailable()
+        : safeStorage.isEncryptionAvailable();
     assert.equal(
-      safeStorage.isEncryptionAvailable(),
+      encryptionAvailable,
       true,
-      'Electron safeStorage.isEncryptionAvailable() returned false on Windows!',
+      'Electron safeStorage encryption returned false on Windows!',
     );
 
     const dpapiProbe = 'BetterChat-DPAPI-Probe-String';
-    const dpapiCiphertext = safeStorage.encryptString(dpapiProbe);
+    const dpapiCiphertext =
+      typeof safeStorage.encryptStringAsync === 'function'
+        ? await safeStorage.encryptStringAsync(dpapiProbe)
+        : safeStorage.encryptString(dpapiProbe);
     assert.equal(Buffer.isBuffer(dpapiCiphertext), true);
     assert.equal(dpapiCiphertext.includes(Buffer.from(dpapiProbe)), false);
-    assert.equal(safeStorage.decryptString(dpapiCiphertext), dpapiProbe);
+
+    let decryptedProbe;
+    if (typeof safeStorage.decryptStringAsync === 'function') {
+      const decRes = await safeStorage.decryptStringAsync(dpapiCiphertext);
+      decryptedProbe = decRes && typeof decRes === 'object' && 'result' in decRes ? decRes.result : String(decRes);
+    } else {
+      decryptedProbe = safeStorage.decryptString(dpapiCiphertext);
+    }
+    assert.equal(decryptedProbe, dpapiProbe);
     console.log('PASS [Windows DPAPI]: safeStorage encryption/decryption verified.');
 
     // 2. Register real s3Desktop handlers and reject unvalidated keys
@@ -187,18 +220,32 @@ async function runVerification() {
     assert.equal(fs.existsSync(vaultPath), false);
     console.log('PASS [E2EE Round-Trip]: Encrypted upload, presign, download, decrypt, and cleanup verified.');
 
-    app.exit(0);
+    exitCode = 0;
   } catch (err) {
     console.error('FAIL [Windows DPAPI Verification]:', err);
-    app.exit(1);
+    exitCode = 1;
   } finally {
-    server.close();
+    try {
+      await new Promise((resolve) => server.close(() => resolve()));
+    } catch {
+      // server already closed
+    }
     if (prevEndpoint !== undefined) process.env.ALTARE_S3_ENDPOINT = prevEndpoint;
     else delete process.env.ALTARE_S3_ENDPOINT;
     if (prevAk !== undefined) process.env.ALTARE_S3_ACCESS_KEY_ID = prevAk;
     if (prevSk !== undefined) process.env.ALTARE_S3_SECRET_ACCESS_KEY = prevSk;
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await safeRemoveDir(tmpDir);
+    app.exit(exitCode);
   }
 }
 
-app.whenReady().then(runVerification);
+app.whenReady().then(async () => {
+  try {
+    await runVerification();
+  } catch (fatal) {
+    console.error('Fatal unhandled error in DPAPI verification:', fatal);
+    app.exit(1);
+  }
+});

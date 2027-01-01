@@ -227,7 +227,11 @@ function verifyPackagedAsar() {
   const mainInAsar = asar.extractFile(asarPath, 'electron/main.cjs').toString('utf8');
   const s3InAsar = asar.extractFile(asarPath, 'electron/s3Desktop.cjs').toString('utf8');
   assert.equal(mainInAsar.includes('safeStorage'), true, '[app.asar] electron/main.cjs missing safeStorage');
-  assert.equal(s3InAsar.includes('safeStorage.encryptString'), true, '[app.asar] electron/s3Desktop.cjs missing safeStorage.encryptString');
+  assert.equal(
+    s3InAsar.includes('safeStorage.encryptString') || s3InAsar.includes('safeStorageEncrypt'),
+    true,
+    '[app.asar] electron/s3Desktop.cjs missing safeStorage encryption',
+  );
   assert.equal(s3InAsar.includes('altare-s3.json'), false, '[app.asar] electron/s3Desktop.cjs contains plaintext JSON reference');
 
   console.log(`PASS: Verified packaged app.asar (${entries.length} entries, HTML: ${htmlEntryPath}, Scripts: ${resolvedJsEntries.join(', ')}) for both NSIS & Portable Windows builds.`);
