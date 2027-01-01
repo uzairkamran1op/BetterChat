@@ -45,13 +45,17 @@ jobs:
           }
           const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
           const ts = lock.packages && lock.packages['node_modules/typescript'];
-          const winTs = lock.packages && lock.packages['node_modules/@typescript/typescript-win32-x64'];
           console.log('lockfile typescript:', ts && ts.version);
-          console.log('lockfile @typescript/typescript-win32-x64:', winTs ? winTs.version + ' (os=' + winTs.os + ', cpu=' + winTs.cpu + ', optional=' + winTs.optional + ')' : 'MISSING');
-          if (!winTs || !winTs.resolved || !winTs.integrity) {
-            console.error('ERROR: Pushed package-lock.json is stale and missing @typescript/typescript-win32-x64! Push the updated package-lock.json from your workspace.');
+          if (!ts || !ts.version || !ts.version.startsWith('5.')) {
+            console.error('ERROR: Expected pure-JS TypeScript 5.x in package-lock.json, found:', ts && ts.version);
             process.exit(1);
           }
+          const nativeTs = Object.keys(lock.packages || {}).filter(k => k.includes('@typescript/typescript-'));
+          if (nativeTs.length > 0) {
+            console.error('ERROR: Unexpected native TypeScript platform packages found in lockfile:', nativeTs);
+            process.exit(1);
+          }
+          console.log('Verified: pure-JS cross-platform TypeScript with zero @typescript/typescript-* platform packages.');
           '@ | node
 
       - name: Remove stale node_modules and clean npm cache
@@ -67,12 +71,13 @@ jobs:
           NPM_CONFIG_OPTIONAL: "true"
         run: npm ci --include=optional --legacy-peer-deps
 
-      - name: Verify Windows x64 optional native binaries were installed
+      - name: Verify TypeScript 5.9.3 and Windows x64 build binaries
         shell: pwsh
         run: |
           $requiredFiles = @(
-            "node_modules/@typescript/typescript-win32-x64/package.json",
-            "node_modules/@typescript/typescript-win32-x64/lib/tsc.exe",
+            "node_modules/typescript/package.json",
+            "node_modules/typescript/bin/tsc",
+            "node_modules/typescript/lib/tsc.js",
             "node_modules/@rolldown/binding-win32-x64-msvc/package.json",
             "node_modules/@tailwindcss/oxide-win32-x64-msvc/package.json",
             "node_modules/lightningcss-win32-x64-msvc/package.json",
@@ -89,12 +94,10 @@ jobs:
             }
           }
           if ($missing) {
-            Write-Host "--- Diagnostics ---"
-            npm ls typescript @typescript/typescript-win32-x64 --all
-            Get-ChildItem -Path "node_modules/@typescript" -ErrorAction SilentlyContinue | Format-Table Name, Mode
-            Write-Error "One or more required Windows x64 optional native binaries are missing after npm ci."
+            Write-Error "One or more required TypeScript or Windows x64 build files are missing after npm ci."
             exit 1
           }
+          npx tsc --version
 
       - name: Configure and validate Firebase client config securely
         shell: pwsh
