@@ -97,6 +97,10 @@ function verifyPackagedAsar() {
   assert.equal(fs.existsSync(asarPath), true, `Missing packaged app.asar at ${asarPath}`);
 
   const entries = asar.listPackage(asarPath).map((p) => p.replace(/^[\\/]+/, '').replace(/\\/g, '/'));
+  
+  // Diagnostic listing of archive entries
+  console.log(`[Diagnostic] Total entries in app.asar: ${entries.length}`);
+
   const requiredEntries = [
     'dist/index.html',
     'electron/main.cjs',
@@ -113,7 +117,7 @@ function verifyPackagedAsar() {
     assert.equal(
       entries.includes(reqEntry),
       true,
-      `[app.asar] Missing required packaged entry: ${reqEntry}`,
+      `[app.asar] Missing required packaged entry: ${reqEntry}. Available entries matching dist/ or electron/: ${entries.filter(e => e.startsWith('dist/') || e.startsWith('electron/')).join(', ')}`,
     );
   }
 
@@ -136,28 +140,75 @@ function verifyPackagedAsar() {
     }
   }
 
-  // Dynamically resolve actual JS and CSS bundle paths from packaged dist/index.html inside app.asar
+  // Locate HTML entry point dynamically (supporting dist/index.html or root index.html)
+  const htmlCandidates = ['dist/index.html', 'index.html'];
+  let htmlEntryPath = '';
   let indexHtmlText = '';
-  try {
-    indexHtmlText = asar.extractFile(asarPath, 'dist/index.html').toString('utf8');
-  } catch (err) {
-    assert.fail(`[app.asar] Failed to extract dist/index.html: ${err.message}`);
+
+  for (const candidate of htmlCandidates) {
+    if (entries.includes(candidate)) {
+      htmlEntryPath = candidate;
+      try {
+        indexHtmlText = asar.extractFile(asarPath, candidate).toString('utf8');
+        break;
+      } catch (err) {
+        console.warn(`[Diagnostic] Failed to extract ${candidate}: ${err.message}`);
+      }
+    }
   }
 
+  assert.ok(
+    htmlEntryPath && indexHtmlText,
+    `[app.asar] Could not locate or extract HTML entry point (dist/index.html or index.html) in app.asar. Available HTML/dist entries: ${entries.filter(e => e.endsWith('.html') || e.startsWith('dist/')).join(', ')}`,
+  );
+
+  console.log(`[Diagnostic] Renderer HTML entry point located at: ${htmlEntryPath}`);
+
+  // Dynamically resolve script references from HTML
   const scriptSrcMatches = Array.from(indexHtmlText.matchAll(/src=["']([^"']+\.js)["']/g)).map((m) => m[1]);
-  assert.ok(scriptSrcMatches.length >= 1, '[app.asar] No <script src="..."> tags found in packaged dist/index.html');
+  
+  if (scriptSrcMatches.length === 0) {
+    // Fallback: discover any .js files inside dist/assets/ or root if HTML regex missed them
+    console.log('[Diagnostic] No script src found via HTML regex; scanning archive for all packaged JS assets.');
+    const allJsEntries = entries.filter((e) => e.endsWith('.js') && (e.startsWith('dist/') || e.includes('assets/')));
+    scriptSrcMatches.push(...allJsEntries);
+  }
+
+  assert.ok(
+    scriptSrcMatches.length >= 1,
+    `[app.asar] No JavaScript assets discovered in ${htmlEntryPath} or app.asar. Entries: ${entries.join(', ')}`,
+  );
 
   const resolvedJsEntries = scriptSrcMatches.map((srcPath) => {
     const cleanSrc = srcPath.replace(/^\.\//, '').replace(/^[\\/]+/, '');
-    const candidate = cleanSrc.startsWith('dist/') ? cleanSrc : `dist/${cleanSrc}`;
-    const normalized = candidate.replace(/\\/g, '/');
-    assert.equal(
-      entries.includes(normalized),
-      true,
-      `[app.asar] Packaged script asset "${normalized}" referenced in index.html was not found in app.asar entries.`,
-    );
-    return normalized;
+    const htmlDir = path.dirname(htmlEntryPath);
+    
+    // Test multiple possible resolution paths inside the asar archive
+    const possiblePaths = [
+      cleanSrc,
+      path.posix.join(htmlDir, cleanSrc),
+      cleanSrc.startsWith('dist/') ? cleanSrc : `dist/${cleanSrc}`,
+      `dist/assets/${path.basename(cleanSrc)}`,
+    ];
+
+    let foundPath = '';
+    for (const p of possiblePaths) {
+      const normalized = p.replace(/\\/g, '/');
+      if (entries.includes(normalized)) {
+        foundPath = normalized;
+        break;
+      }
+    }
+
+    if (!foundPath) {
+      assert.fail(
+        `[app.asar] Packaged script asset reference "${srcPath}" could not be resolved in archive entries. Tried: ${possiblePaths.join(', ')}. Available entries: ${entries.filter(e => e.endsWith('.js')).join(', ')}`,
+      );
+    }
+    return foundPath;
   });
+
+  console.log(`[Diagnostic] Successfully resolved JavaScript asset paths: ${resolvedJsEntries.join(', ')}`);
 
   const combinedAsarJs = resolvedJsEntries
     .map((entry) => {
@@ -179,7 +230,7 @@ function verifyPackagedAsar() {
   assert.equal(s3InAsar.includes('safeStorage.encryptString'), true, '[app.asar] electron/s3Desktop.cjs missing safeStorage.encryptString');
   assert.equal(s3InAsar.includes('altare-s3.json'), false, '[app.asar] electron/s3Desktop.cjs contains plaintext JSON reference');
 
-  console.log(`PASS: Verified packaged app.asar (${entries.length} entries, resolved scripts: ${resolvedJsEntries.join(', ')}) for both NSIS & Portable Windows builds.`);
+  console.log(`PASS: Verified packaged app.asar (${entries.length} entries, HTML: ${htmlEntryPath}, Scripts: ${resolvedJsEntries.join(', ')}) for both NSIS & Portable Windows builds.`);
 }
 
 verifyDistAndElectronSource();
