@@ -142,6 +142,90 @@ jobs:
       - name: Install Electron and electron-builder
         run: npm install --no-save --legacy-peer-deps electron electron-builder
 
+      - name: Validate official Windows application icon before packaging
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          const fs = require('fs');
+          const path = require('path');
+
+          const cfg = JSON.parse(fs.readFileSync('electron-builder.json', 'utf8'));
+          const iconPaths = new Set([
+            cfg.win && cfg.win.icon,
+            cfg.nsis && cfg.nsis.installerIcon,
+            cfg.nsis && cfg.nsis.uninstallerIcon,
+            cfg.nsis && cfg.nsis.installerHeaderIcon,
+            'build/icon.ico',
+          ].filter(Boolean));
+
+          for (const rel of iconPaths) {
+            const full = path.resolve(rel);
+            if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+              console.error(`MISSING Windows icon resource: ${rel} (expected at ${full})`);
+              console.error('Make sure build/ is NOT in .gitignore and build/icon.ico is committed to Git.');
+              process.exit(1);
+            }
+            const size = fs.statSync(full).size;
+            if (size <= 0) {
+              console.error(`EMPTY Windows icon resource (0 bytes): ${rel}`);
+              process.exit(1);
+            }
+            console.log(`OK icon path: ${rel} (${size} bytes)`);
+          }
+
+          const icoPath = path.resolve('build/icon.ico');
+          const buf = fs.readFileSync(icoPath);
+          if (buf.length < 22) {
+            console.error(`INVALID ICO: build/icon.ico is too small (${buf.length} bytes).`);
+            process.exit(1);
+          }
+          const reserved = buf.readUInt16LE(0);
+          const type = buf.readUInt16LE(2);
+          const count = buf.readUInt16LE(4);
+          if (reserved !== 0 || type !== 1 || count < 1) {
+            console.error(`INVALID ICO header in build/icon.ico (reserved=${reserved}, type=${type}, count=${count}).`);
+            process.exit(1);
+          }
+
+          const sizes = [];
+          for (let i = 0; i < count; i++) {
+            const off = 6 + i * 16;
+            const w = buf[off] || 256;
+            const h = buf[off + 1] || 256;
+            const imgSize = buf.readUInt32LE(off + 8);
+            const imgOff = buf.readUInt32LE(off + 12);
+            if (imgSize <= 0 || imgOff + imgSize > buf.length) {
+              console.error(`INVALID ICO frame ${i} bounds in build/icon.ico (${w}x${h}).`);
+              process.exit(1);
+            }
+            const sig = buf.subarray(imgOff, imgOff + 4).toString('hex');
+            const fmt = sig === '89504e47' ? 'PNG' : (buf.readUInt32LE(imgOff) === 40 ? 'DIB' : `UNKNOWN(${sig})`);
+            sizes.push(w);
+            console.log(`  ICO frame ${i}: ${w}x${h} ${fmt} (${imgSize} bytes)`);
+          }
+
+          const requiredSizes = [16, 24, 32, 48, 64, 128, 256];
+          const missingSizes = requiredSizes.filter(s => !sizes.includes(s));
+          if (missingSizes.length > 0) {
+            console.error(`INVALID ICO: build/icon.ico is missing required Windows sizes: ${missingSizes.join(', ')}`);
+            process.exit(1);
+          }
+
+          const pngPath = path.resolve('build/icon.png');
+          if (!fs.existsSync(pngPath) || fs.statSync(pngPath).size <= 0) {
+            console.error('MISSING or empty build/icon.png.');
+            process.exit(1);
+          }
+          const pngBuf = fs.readFileSync(pngPath);
+          if (pngBuf.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') {
+            console.error('INVALID PNG signature in build/icon.png.');
+            process.exit(1);
+          }
+          console.log(`OK build/icon.png (${pngBuf.readUInt32BE(16)}x${pngBuf.readUInt32BE(20)}, ${pngBuf.length} bytes)`);
+          console.log(`Verified official BetterChat Windows icon (${sizes.join(', ')} px).`);
+          '@ | node
+
       - name: Package Windows NSIS and Portable EXE installers
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
