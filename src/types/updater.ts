@@ -38,6 +38,7 @@ export interface DesktopUpdaterBridge {
   checkForUpdates: () => Promise<UpdaterState>;
   performStartupCheck: () => Promise<UpdaterState>;
   downloadUpdate: () => Promise<UpdaterState>;
+  cancelDownload?: () => Promise<{ ok: boolean; reason?: string }>;
   quitAndInstall: () => Promise<{ ok: boolean; reason?: string }>;
   setAutoCheck: (enabled: boolean) => Promise<UpdaterState>;
   openReleasesPage: (url?: string) => Promise<{ ok: boolean; url: string }>;

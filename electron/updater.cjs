@@ -79,6 +79,8 @@ class BetterChatUpdater {
     this.checking = false;
     this.downloading = false;
     this.updateDownloaded = false;
+    this.downloadCancellationToken = null;
+    this.downloadCanceledByUser = false;
 
     const isPortable = Boolean(
       process.env.PORTABLE_EXECUTABLE_DIR || process.env.PORTABLE_EXECUTABLE_FILE,
@@ -178,8 +180,10 @@ class BetterChatUpdater {
     }
 
     try {
-      const { autoUpdater } = require('electron-updater');
+      const updaterPkg = require('electron-updater');
+      const { autoUpdater, CancellationToken } = updaterPkg;
       this.autoUpdater = autoUpdater;
+      this.CancellationToken = typeof CancellationToken === 'function' ? CancellationToken : null;
 
       autoUpdater.autoDownload = false;
       autoUpdater.autoInstallOnAppQuit = false;
@@ -261,6 +265,8 @@ class BetterChatUpdater {
 
       autoUpdater.on('update-downloaded', (info) => {
         this.downloading = false;
+        this.downloadCancellationToken = null;
+        this.downloadCanceledByUser = false;
         this.updateDownloaded = true;
         this.emitState({
           status: 'verifying',
@@ -282,6 +288,20 @@ class BetterChatUpdater {
       autoUpdater.on('error', (err) => {
         this.checking = false;
         this.downloading = false;
+        this.downloadCancellationToken = null;
+        const msg = err && typeof err.message === 'string' ? err.message : '';
+        if (this.downloadCanceledByUser || /cancel(l)?ed/i.test(msg)) {
+          this.downloadCanceledByUser = false;
+          this.emitState({
+            status: 'available',
+            statusMessage: 'Update download canceled.',
+            downloadedBytes: 0,
+            percent: 0,
+            bytesPerSecond: 0,
+            error: null,
+          });
+          return;
+        }
         const checkedAt = new Date().toISOString();
         this.state.lastCheckedAt = checkedAt;
         this.saveSettings();
@@ -437,16 +457,35 @@ class BetterChatUpdater {
 
     try {
       this.downloading = true;
+      this.downloadCanceledByUser = false;
+      this.downloadCancellationToken = this.CancellationToken ? new this.CancellationToken() : null;
       this.emitState({
         status: 'downloading',
         statusMessage: 'Downloading update...',
         percent: 0,
         downloadedBytes: 0,
+        bytesPerSecond: 0,
         error: null,
       });
-      await this.autoUpdater.downloadUpdate();
+      await (this.downloadCancellationToken
+        ? this.autoUpdater.downloadUpdate(this.downloadCancellationToken)
+        : this.autoUpdater.downloadUpdate());
     } catch (err) {
       this.downloading = false;
+      this.downloadCancellationToken = null;
+      const msg = err && typeof err.message === 'string' ? err.message : '';
+      if (this.downloadCanceledByUser || /cancel(l)?ed/i.test(msg)) {
+        this.downloadCanceledByUser = false;
+        this.emitState({
+          status: 'available',
+          statusMessage: 'Update download canceled.',
+          downloadedBytes: 0,
+          percent: 0,
+          bytesPerSecond: 0,
+          error: null,
+        });
+        return this.getState();
+      }
       this.emitState({
         status: 'error',
         statusMessage: 'Download failed.',
@@ -454,6 +493,29 @@ class BetterChatUpdater {
       });
     }
     return this.getState();
+  }
+
+  cancelDownload() {
+    if (!this.downloading || !this.downloadCancellationToken) {
+      return { ok: false, reason: 'No active update download to cancel.' };
+    }
+    this.downloadCanceledByUser = true;
+    try {
+      this.downloadCancellationToken.cancel();
+    } catch {
+      // ignore cancellation token errors
+    }
+    this.downloading = false;
+    this.downloadCancellationToken = null;
+    this.emitState({
+      status: 'available',
+      statusMessage: 'Update download canceled.',
+      downloadedBytes: 0,
+      percent: 0,
+      bytesPerSecond: 0,
+      error: null,
+    });
+    return { ok: true };
   }
 
   quitAndInstall() {

@@ -45,17 +45,137 @@ export const channelNameSchema = z
   .min(1, 'Channel name is required.')
   .max(50, 'Channel name must be 50 characters or fewer.');
 
-export const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB
+export type AttachmentCategory = 'image' | 'video' | 'document';
 
-export function validateUploadFile(file: File): string | null {
-  if (file.size > MAX_UPLOAD_BYTES) {
-    return 'File exceeds the 15 MB limit.';
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
+export const MAX_DM_VIDEO_BYTES = 20 * 1024 * 1024; // 20 MB
+export const MAX_SHARED_VIDEO_BYTES = 15 * 1024 * 1024; // 15 MB
+export const MAX_DOCUMENT_BYTES = 15 * 1024 * 1024; // 15 MB
+export const MAX_UPLOAD_BYTES = MAX_DM_VIDEO_BYTES;
+
+const BLOCKED_EXTENSIONS = [
+  '.exe', '.bat', '.cmd', '.msi', '.scr', '.js', '.mjs', '.cjs',
+  '.vbs', '.vbe', '.ps1', '.hta', '.com', '.pif', '.jar', '.sh',
+  '.dll', '.sys', '.reg',
+];
+
+const EXTENSION_MIME_MAP: Record<string, string> = {
+  // Images
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  // Videos
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.ogv': 'video/ogg',
+  '.mkv': 'video/x-matroska',
+  // Documents & Audio
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.csv': 'text/csv',
+  '.json': 'application/json',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.rtf': 'application/rtf',
+  '.zip': 'application/zip',
+  '.7z': 'application/x-7z-compressed',
+  '.tar': 'application/x-tar',
+  '.gz': 'application/gzip',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+};
+
+function getFileExtension(name: string): string {
+  const idx = name.lastIndexOf('.');
+  if (idx < 0) return '';
+  return name.slice(idx).toLowerCase();
+}
+
+export function resolveFileMimeType(file: File): string {
+  const declared = (file.type || '').trim().toLowerCase();
+  const ext = getFileExtension(file.name);
+  if (declared && declared !== 'application/octet-stream') {
+    return declared;
   }
-  const blockedExtensions = ['.exe', '.bat', '.cmd', '.msi', '.scr', '.js', '.vbs'];
+  return EXTENSION_MIME_MAP[ext] || declared || 'application/octet-stream';
+}
+
+export function classifyAttachmentCategory(mimeType: string, fileName: string): AttachmentCategory {
+  const lowerMime = mimeType.toLowerCase();
+  const ext = getFileExtension(fileName);
+  if (lowerMime.startsWith('image/') || ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.bmp'].includes(ext)) {
+    return 'image';
+  }
+  if (lowerMime.startsWith('video/') || ['.mp4', '.m4v', '.webm', '.mov', '.ogv', '.mkv'].includes(ext)) {
+    return 'video';
+  }
+  return 'document';
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function validateUploadFile(
+  file: File,
+  options?: { scope?: 'dm' | 'group' | 'server' | 'profile'; imagesOnly?: boolean },
+): string | null {
+  if (!file || file.size <= 0) {
+    return 'Selected file is empty (0 bytes) and cannot be uploaded.';
+  }
+
   const lower = file.name.toLowerCase();
-  if (blockedExtensions.some((ext) => lower.endsWith(ext))) {
-    return 'Executable files are not permitted for security reasons.';
+  if (BLOCKED_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
+    return 'Executable and script files are not permitted for security reasons.';
   }
+
+  const mime = resolveFileMimeType(file);
+  if (mime === 'image/svg+xml' || lower.endsWith('.svg')) {
+    return 'SVG files are blocked as uploads to prevent embedded script payloads.';
+  }
+
+  const category = classifyAttachmentCategory(mime, file.name);
+  if (options?.imagesOnly && category !== 'image') {
+    return 'Please select a valid image file (PNG, JPG, WebP, or GIF).';
+  }
+
+  if (options?.scope === 'profile' || category === 'image') {
+    if (file.size > MAX_IMAGE_BYTES) {
+      return `Images must be 10 MB or smaller (selected file is ${formatFileSize(file.size)}).`;
+    }
+    return null;
+  }
+
+  if (category === 'video') {
+    const maxVideo = options?.scope === 'dm' ? MAX_DM_VIDEO_BYTES : MAX_SHARED_VIDEO_BYTES;
+    const maxMb = Math.round(maxVideo / (1024 * 1024));
+    if (file.size > maxVideo) {
+      return `Videos in this chat must be ${maxMb} MB or smaller (selected file is ${formatFileSize(file.size)}).`;
+    }
+    return null;
+  }
+
+  if (file.size > MAX_DOCUMENT_BYTES) {
+    return `Documents must be 15 MB or smaller (selected file is ${formatFileSize(file.size)}).`;
+  }
+
   return null;
 }
 

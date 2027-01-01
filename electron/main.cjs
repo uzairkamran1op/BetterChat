@@ -1,6 +1,20 @@
-const { app, BrowserWindow, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, safeStorage, shell } = require('electron');
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { BetterChatUpdater } = require('./updater.cjs');
+const { registerDesktopS3Handlers } = require('./s3Desktop.cjs');
+
+const SMOKE_OUT_PATH = process.env.BETTERCHAT_WINDOWS_SMOKE_OUT
+  ? String(process.env.BETTERCHAT_WINDOWS_SMOKE_OUT).trim()
+  : '';
+let smokeUserDataDir = '';
+
+if (SMOKE_OUT_PATH) {
+  smokeUserDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'betterchat-smoke-'));
+  app.setPath('userData', smokeUserDataDir);
+  app.commandLine.appendSwitch('disable-gpu');
+}
 
 let mainWindow = null;
 let updater = null;
@@ -67,6 +81,7 @@ ipcMain.handle('bc:updater:get-state', () => {
 ipcMain.handle('bc:updater:check', () => updater?.checkForUpdates());
 ipcMain.handle('bc:updater:startup-check', () => updater?.performStartupCheck());
 ipcMain.handle('bc:updater:download', () => updater?.downloadUpdate());
+ipcMain.handle('bc:updater:cancel-download', () => updater?.cancelDownload());
 ipcMain.handle('bc:updater:install', () => updater?.quitAndInstall());
 ipcMain.handle('bc:updater:set-auto-check', (_event, enabled) =>
   updater?.setAutoCheckEnabled(Boolean(enabled)),
@@ -75,7 +90,21 @@ ipcMain.handle('bc:updater:open-releases', (_event, url) =>
   updater?.openReleasesPage(url),
 );
 
+registerDesktopS3Handlers(app, ipcMain, safeStorage);
+
 app.whenReady().then(() => {
+  if (SMOKE_OUT_PATH) {
+    const { runDesktopSmokeCheck } = require('./desktopSmoke.cjs');
+    void runDesktopSmokeCheck({
+      app,
+      BrowserWindow,
+      safeStorage,
+      smokeOutPath: SMOKE_OUT_PATH,
+      smokeUserDataDir,
+    });
+    return;
+  }
+
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

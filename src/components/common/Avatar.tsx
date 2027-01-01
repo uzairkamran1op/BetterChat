@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { isAltareMediaPointer, resolveMediaUrl } from '../../lib/storageApi';
 import { isSafeHttpUrl } from '../../lib/validation';
 
 interface AvatarProps {
@@ -34,7 +35,35 @@ function getInitials(name: string): string {
 
 export function Avatar({ name, src, size = 'md', presence, className = '' }: AvatarProps) {
   const [failed, setFailed] = useState(false);
-  const validSrc = src && isSafeHttpUrl(src) && !failed ? src : null;
+  const [resolvedSrc, setResolvedSrc] = useState<string | null>(() =>
+    src && !isAltareMediaPointer(src) && isSafeHttpUrl(src) ? src : null,
+  );
+
+  useEffect(() => {
+    let active = true;
+    setFailed(false);
+
+    if (!src) {
+      setResolvedSrc(null);
+      return;
+    }
+
+    if (!isAltareMediaPointer(src)) {
+      setResolvedSrc(isSafeHttpUrl(src) ? src : null);
+      return;
+    }
+
+    void resolveMediaUrl(src).then((url) => {
+      if (!active) return;
+      setResolvedSrc(url && isSafeHttpUrl(url) ? url : null);
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [src]);
+
+  const validSrc = resolvedSrc && !failed ? resolvedSrc : null;
 
   return (
     <div className={`relative inline-flex shrink-0 ${SIZE_MAP[size]} ${className}`}>

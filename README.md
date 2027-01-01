@@ -16,7 +16,7 @@ BetterChat is a next-generation communication platform featuring real Firebase A
    - `npm run dev`
 
 3. **Windows Desktop `.exe` Installer (Electron)**
-   - **Option A — Automated Cloud Build (GitHub Actions):** Push or sync this repository to GitHub. The included workflow (`.github/workflows/build-windows-exe.yml`) builds both the NSIS installer (`BetterChat-1.0.0-x64.exe`) and portable app (`BetterChat-Portable-1.0.0.exe`) automatically on `windows-latest`. Download them from your repo's **Actions → Build BetterChat Windows EXE → Artifacts**.
+   - **Option A — Automated Cloud Build (GitHub Actions):** Push or sync this repository to GitHub. The included workflow (`.github/workflows/build-windows-exe.yml`) builds both the NSIS installer (`BetterChat-1.0.1-x64.exe`) and portable app (`BetterChat-Portable-1.0.1.exe`) automatically on `windows-latest`. Download them from your repo's **Actions → Build BetterChat Windows EXE → Artifacts**.
    - **Option B — One-Click Local Build on Windows:** Double-click `build-windows.bat` (requires Node.js 22 LTS). It compiles the app and opens the `release/` folder containing your `.exe` files.
    - **Manual command:** `npm install --save-dev electron electron-builder && npm run dist:win`
 

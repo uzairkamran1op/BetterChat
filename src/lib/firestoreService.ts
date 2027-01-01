@@ -15,26 +15,39 @@ import {
   writeBatch,
   increment,
 } from 'firebase/firestore';
-import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import {
   buildEnvelopeFingerprint,
+  decryptAttachmentBytes,
   encryptAttachmentBytes,
   encryptDirectMessage,
   setCachedDecryptedMessage,
+  unwrapAttachmentKeyEnvelope,
+  wrapAttachmentKeyEnvelope,
   type StoredDeviceKeyBundle,
 } from './e2ee';
-import { db, handleFirestoreError, OperationType, storage } from './firebase';
+import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import {
+  ALTARE_MEDIA_PREFIX,
+  deleteAltareObject,
+  fetchAltareBytes,
+  requestPresignedDownloadUrl,
+  uploadToAltareViaBackend,
+} from './storageApi';
 import {
   buildDirectConversationId,
   buildFriendRequestId,
   buildFriendshipId,
+  classifyAttachmentCategory,
   generateInviteCode,
+  resolveFileMimeType,
   validateUploadFile,
+  type AttachmentCategory,
 } from './validation';
 import type {
   AppNotification,
   Channel,
   MessageAttachment,
+  MessageAttachmentKeyEnvelope,
   UserProfile,
 } from '../types';
 
@@ -394,42 +407,341 @@ export async function sendDirectMessageEncrypted(params: {
   return msgRef.id;
 }
 
-export async function uploadAttachment(
-  pathPrefix: string,
+export interface UploadProgressState {
+  phase: 'encrypting' | 'uploading' | 'finalizing';
+  bytesTransferred: number;
+  totalBytes: number;
+  percent: number;
+}
+
+export interface UploadAttachmentParams {
+  scope: 'dm' | 'group' | 'server';
+  targetId: string;
+  file: File;
+  encrypt: boolean;
+  senderKeys?: StoredDeviceKeyBundle | null;
+  recipientPublicIdentityKey?: string;
+  onProgress?: (progress: UploadProgressState) => void;
+  onTaskCreated?: (cancel: () => void) => void;
+}
+
+export async function uploadProfileMedia(
+  uid: string,
   file: File,
-  encrypt: boolean,
-): Promise<MessageAttachment> {
-  const validationErr = validateUploadFile(file);
+  kind: 'avatar' | 'banner',
+): Promise<string> {
+  const validationErr = validateUploadFile(file, { scope: 'profile', imagesOnly: true });
   if (validationErr) throw new Error(validationErr);
 
-  const safeName = file.name.replace(/[^a-zA-Z0-9._\-]/g, '_').slice(0, 80);
-  const fullPath = `${pathPrefix}/${Date.now()}_${safeName}`;
-  const storageRef = ref(storage, fullPath);
+  const mime = resolveFileMimeType(file);
+  const extMatch = file.name.toLowerCase().match(/\.[a-z0-9]+$/);
+  const ext = extMatch ? extMatch[0] : '.png';
 
-  if (encrypt) {
+  const res = await uploadToAltareViaBackend({
+    scope: 'profile',
+    targetId: uid,
+    blob: file,
+    contentType: mime,
+    encrypted: false,
+    fileExt: ext,
+  });
+
+  // Store private key pointer so Avatar/ProfileView resolve short-lived presigned URLs
+  return `${ALTARE_MEDIA_PREFIX}${res.storageKey}`;
+}
+
+export async function uploadAttachment(params: UploadAttachmentParams): Promise<MessageAttachment> {
+  const {
+    scope,
+    targetId,
+    file,
+    encrypt,
+    senderKeys,
+    recipientPublicIdentityKey,
+    onProgress,
+    onTaskCreated,
+  } = params;
+
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Sign in to your account before uploading attachments.');
+  }
+  if (!user.emailVerified) {
+    throw new Error('Verify your email address before uploading attachments.');
+  }
+
+  const validationErr = validateUploadFile(file, { scope });
+  if (validationErr) throw new Error(validationErr);
+
+  const resolvedMime = resolveFileMimeType(file);
+  const category = classifyAttachmentCategory(resolvedMime, file.name);
+  const extMatch = file.name.toLowerCase().match(/\.[a-z0-9]+$/);
+  const ext = extMatch ? extMatch[0] : '.bin';
+
+  if (scope === 'dm') {
+    if (!encrypt || !senderKeys || !recipientPublicIdentityKey) {
+      throw new Error(
+        'Cannot upload private DM attachment: both devices must have active E2EE identity keys.',
+      );
+    }
+
+    onProgress?.({
+      phase: 'encrypting',
+      bytesTransferred: 0,
+      totalBytes: file.size,
+      percent: 0,
+    });
+
     const buf = await file.arrayBuffer();
     const { encryptedBlob, ivB64, keyB64 } = await encryptAttachmentBytes(buf);
-    await uploadBytes(storageRef, encryptedBlob);
-    const url = await getDownloadURL(storageRef);
-    return {
-      name: file.name,
-      mimeType: file.type || 'application/octet-stream',
-      size: file.size,
-      url,
+    const wrappedEnvelope = await wrapAttachmentKeyEnvelope(
+      {
+        v: 1,
+        keyB64,
+        ivB64,
+        name: file.name,
+        mimeType: resolvedMime,
+        size: file.size,
+        category,
+      },
+      senderKeys,
+      recipientPublicIdentityKey,
+    );
+
+    const res = await uploadToAltareViaBackend({
+      scope: 'dm',
+      targetId,
+      blob: encryptedBlob,
+      contentType: 'application/octet-stream',
       encrypted: true,
-      iv: ivB64,
-      keyEnvelope: keyB64,
+      fileExt: '.enc',
+      onProgress: (bytesTransferred, totalBytes) => {
+        const percent = totalBytes > 0 ? Math.min(99, Math.round((bytesTransferred / totalBytes) * 100)) : 0;
+        onProgress?.({
+          phase: 'uploading',
+          bytesTransferred,
+          totalBytes,
+          percent,
+        });
+      },
+      onTaskCreated,
+    });
+
+    onProgress?.({
+      phase: 'finalizing',
+      bytesTransferred: encryptedBlob.size,
+      totalBytes: encryptedBlob.size,
+      percent: 100,
+    });
+
+    return {
+      // Keep original filename & MIME sealed inside E2EE keyEnvelope
+      name: `Encrypted ${category}`,
+      mimeType: 'application/octet-stream',
+      size: file.size,
+      category,
+      provider: 'altare-s3',
+      storageKey: res.storageKey,
+      encrypted: true,
+      keyEnvelope: wrappedEnvelope,
     };
   }
 
-  await uploadBytes(storageRef, file);
-  const url = await getDownloadURL(storageRef);
+  const res = await uploadToAltareViaBackend({
+    scope,
+    targetId,
+    blob: file,
+    contentType: resolvedMime,
+    encrypted: false,
+    fileExt: ext,
+    onProgress: (bytesTransferred, totalBytes) => {
+      const percent = totalBytes > 0 ? Math.min(99, Math.round((bytesTransferred / totalBytes) * 100)) : 0;
+      onProgress?.({
+        phase: 'uploading',
+        bytesTransferred,
+        totalBytes,
+        percent,
+      });
+    },
+    onTaskCreated,
+  });
+
+  onProgress?.({
+    phase: 'finalizing',
+    bytesTransferred: file.size,
+    totalBytes: file.size,
+    percent: 100,
+  });
+
   return {
     name: file.name,
-    mimeType: file.type || 'application/octet-stream',
+    mimeType: resolvedMime,
     size: file.size,
-    url,
+    category,
+    provider: 'altare-s3',
+    storageKey: res.storageKey,
     encrypted: false,
+  };
+}
+
+export async function resolveAttachmentPresignedUrl(attachment: MessageAttachment): Promise<string | null> {
+  if (attachment.storageKey) {
+    return requestPresignedDownloadUrl(attachment.storageKey);
+  }
+  return attachment.url || null;
+}
+
+export async function deleteMessageAttachmentObject(attachment?: MessageAttachment): Promise<void> {
+  if (!attachment?.storageKey) return;
+  try {
+    await deleteAltareObject(attachment.storageKey);
+  } catch {
+    // Non-blocking cleanup for already-deleted or permission-restricted S3 objects
+  }
+}
+
+export interface DecryptedAttachmentResult {
+  blob: Blob;
+  name: string;
+  mimeType: string;
+  size: number;
+  category: AttachmentCategory;
+  signatureValid: boolean;
+}
+
+export async function unwrapAttachmentMetadata(
+  attachment: MessageAttachment,
+  senderId: string,
+  currentUid: string,
+  myBundle: StoredDeviceKeyBundle | null,
+  senderPublicSigningKeyB64?: string,
+): Promise<{
+  name: string;
+  mimeType: string;
+  size: number;
+  category: AttachmentCategory;
+  keyB64?: string;
+  ivB64?: string;
+  signatureValid: boolean;
+  locked: boolean;
+}> {
+  if (!attachment.encrypted) {
+    return {
+      name: attachment.name,
+      mimeType: attachment.mimeType || 'application/octet-stream',
+      size: attachment.size,
+      category: attachment.category || classifyAttachmentCategory(attachment.mimeType || '', attachment.name),
+      signatureValid: true,
+      locked: false,
+    };
+  }
+
+  // Modern ECDH-wrapped keyEnvelope object
+  if (attachment.keyEnvelope && typeof attachment.keyEnvelope === 'object' && myBundle) {
+    const unwrapped = await unwrapAttachmentKeyEnvelope(
+      attachment.keyEnvelope as MessageAttachmentKeyEnvelope,
+      senderId,
+      currentUid,
+      myBundle,
+      senderPublicSigningKeyB64,
+    );
+    if (unwrapped) {
+      return {
+        name: unwrapped.payload.name,
+        mimeType: unwrapped.payload.mimeType,
+        size: unwrapped.payload.size || attachment.size,
+        category: unwrapped.payload.category,
+        keyB64: unwrapped.payload.keyB64,
+        ivB64: unwrapped.payload.ivB64,
+        signatureValid: unwrapped.signatureValid,
+        locked: false,
+      };
+    }
+    return {
+      name: attachment.name,
+      mimeType: attachment.mimeType,
+      size: attachment.size,
+      category: attachment.category || 'document',
+      signatureValid: false,
+      locked: true,
+    };
+  }
+
+  // Backwards compatibility for legacy attachments with inline string keyEnvelope + iv
+  if (typeof attachment.keyEnvelope === 'string' && attachment.iv) {
+    return {
+      name: attachment.name,
+      mimeType: attachment.mimeType || 'application/octet-stream',
+      size: attachment.size,
+      category: attachment.category || classifyAttachmentCategory(attachment.mimeType || '', attachment.name),
+      keyB64: attachment.keyEnvelope,
+      ivB64: attachment.iv,
+      signatureValid: false,
+      locked: false,
+    };
+  }
+
+  return {
+    name: attachment.name,
+    mimeType: attachment.mimeType,
+    size: attachment.size,
+    category: attachment.category || 'document',
+    signatureValid: false,
+    locked: true,
+  };
+}
+
+export async function fetchAndDecryptAttachment(
+  attachment: MessageAttachment,
+  senderId: string,
+  currentUid: string,
+  myBundle: StoredDeviceKeyBundle | null,
+  senderPublicSigningKeyB64?: string,
+): Promise<DecryptedAttachmentResult> {
+  const meta = await unwrapAttachmentMetadata(
+    attachment,
+    senderId,
+    currentUid,
+    myBundle,
+    senderPublicSigningKeyB64,
+  );
+
+  if (meta.locked || (attachment.encrypted && (!meta.keyB64 || !meta.ivB64))) {
+    throw new Error('Could not decrypt attachment key on this device.');
+  }
+
+  let rawBuf: ArrayBuffer;
+  if (attachment.storageKey) {
+    rawBuf = await fetchAltareBytes(attachment.storageKey);
+  } else if (attachment.url) {
+    const res = await fetch(attachment.url);
+    if (!res.ok) {
+      throw new Error(`Failed to fetch legacy attachment from Firebase Storage (HTTP ${res.status}).`);
+    }
+    rawBuf = await res.arrayBuffer();
+  } else {
+    throw new Error('Attachment has neither a storageKey nor a download URL.');
+  }
+
+  if (attachment.encrypted && meta.keyB64 && meta.ivB64) {
+    const plainBuf = await decryptAttachmentBytes(rawBuf, meta.keyB64, meta.ivB64);
+    return {
+      blob: new Blob([plainBuf], { type: meta.mimeType }),
+      name: meta.name,
+      mimeType: meta.mimeType,
+      size: meta.size,
+      category: meta.category,
+      signatureValid: meta.signatureValid,
+    };
+  }
+
+  return {
+    blob: new Blob([rawBuf], { type: meta.mimeType }),
+    name: meta.name,
+    mimeType: meta.mimeType,
+    size: meta.size,
+    category: meta.category,
+    signatureValid: true,
   };
 }
 

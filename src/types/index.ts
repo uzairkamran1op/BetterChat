@@ -109,14 +109,27 @@ export interface Friendship {
   createdAt: Timestamp | null;
 }
 
+export interface MessageAttachmentKeyEnvelope {
+  ciphertext: string;
+  iv: string;
+  senderEphemeralPubKey: string;
+  signature: string;
+  senderCiphertext: string;
+  senderIv: string;
+}
+
 export interface MessageAttachment {
   name: string;
   mimeType: string;
   size: number;
-  url: string;
+  url?: string;
+  provider?: 'altare-s3' | 'firebase-storage';
+  storageKey?: string;
+  category?: 'image' | 'video' | 'document';
+  storagePath?: string;
   encrypted?: boolean;
   iv?: string;
-  keyEnvelope?: string;
+  keyEnvelope?: MessageAttachmentKeyEnvelope | string;
 }
 
 export interface Conversation {
@@ -264,7 +277,7 @@ export const BETTERCHAT_BRAND = {
   name: 'BetterChat',
   tagline: 'Made by Uzair',
   creatorCredit: 'The OG Developer: Uzair',
-  version: '1.0.0',
+  version: '1.0.1',
 } as const;
 
 export const DEFAULT_BANNER_IMAGE = './src/assets/images/profile_banner_obsidian_1798798586813.jpg';

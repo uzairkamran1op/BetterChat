@@ -14,7 +14,6 @@ import {
   increment,
 } from 'firebase/firestore';
 import {
-  FileText,
   LogOut,
   Paperclip,
   Plus,
@@ -27,10 +26,18 @@ import {
   X,
 } from 'lucide-react';
 import { db } from '../../lib/firebase';
-import { createGroup, fetchMultipleProfiles, uploadAttachment } from '../../lib/firestoreService';
+import {
+  createGroup,
+  deleteMessageAttachmentObject,
+  fetchMultipleProfiles,
+  uploadAttachment,
+  type UploadProgressState,
+} from '../../lib/firestoreService';
 import { formatShortTime, groupNameSchema } from '../../lib/validation';
 import type { Friendship, Group, GroupMember, SharedMessage, UserProfile } from '../../types';
+import { AttachmentCard } from '../common/AttachmentCard';
 import { Avatar } from '../common/Avatar';
+import { UploadStatusBar } from '../common/UploadStatusBar';
 
 interface GroupsViewProps {
   currentProfile: UserProfile;
@@ -62,8 +69,13 @@ export function GroupsView({
   const [selectedFriends, setSelectedFriends] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
+  const [uploadingFileName, setUploadingFileName] = useState<string | undefined>(undefined);
+  const [pendingRetryFile, setPendingRetryFile] = useState<{ file: File; groupId: string } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadCancelRef = useRef<(() => void) | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const activeGroup = useMemo(
@@ -189,10 +201,29 @@ export function GroupsView({
 
   const handleUploadFile = async (file: File) => {
     if (!activeGroup) return;
+    const groupId = activeGroup.id;
     setError(null);
+    setUploadingFile(true);
+    setUploadingFileName(file.name);
+    setUploadProgress({
+      phase: 'uploading',
+      bytesTransferred: 0,
+      totalBytes: file.size,
+      percent: 0,
+    });
+    setPendingRetryFile({ file, groupId });
     try {
-      const attachment = await uploadAttachment(`groups/${activeGroup.id}`, file, false);
-      await addDoc(collection(db, 'groups', activeGroup.id, 'messages'), {
+      const attachment = await uploadAttachment({
+        scope: 'group',
+        targetId: groupId,
+        file,
+        encrypt: false,
+        onProgress: setUploadProgress,
+        onTaskCreated: (cancel) => {
+          uploadCancelRef.current = cancel;
+        },
+      });
+      await addDoc(collection(db, 'groups', groupId, 'messages'), {
         senderId: currentProfile.uid,
         text: `Shared ${file.name}`,
         attachment,
@@ -202,8 +233,14 @@ export function GroupsView({
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      setPendingRetryFile(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Upload failed.');
+    } finally {
+      uploadCancelRef.current = null;
+      setUploadingFile(false);
+      setUploadProgress(null);
+      setUploadingFileName(undefined);
     }
   };
 
@@ -378,15 +415,13 @@ export function GroupsView({
                               {msg.deleted ? 'Message deleted' : msg.text}
                             </p>
                             {msg.attachment && !msg.deleted && (
-                              <a
-                                href={msg.attachment.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1.5 text-xs underline text-[var(--bc-text-secondary)]"
-                              >
-                                <FileText className="w-3.5 h-3.5" />
-                                <span>{msg.attachment.name}</span>
-                              </a>
+                              <AttachmentCard
+                                attachment={msg.attachment}
+                                senderId={msg.senderId}
+                                currentUid={currentProfile.uid}
+                                deviceKeys={null}
+                                compact
+                              />
                             )}
                             <div className="flex items-center gap-1.5 pt-0.5">
                               {Object.entries(msg.reactions || {}).map(([em, list]) => (
@@ -406,12 +441,15 @@ export function GroupsView({
                                   {(isMine || isAdmin) && (
                                     <button
                                       type="button"
-                                      onClick={() =>
+                                      onClick={() => {
                                         void updateDoc(doc(db, 'groups', activeGroup.id, 'messages', msg.id), {
                                           deleted: true,
                                           updatedAt: serverTimestamp(),
-                                        })
-                                      }
+                                        });
+                                        if (msg.attachment?.storageKey) {
+                                          void deleteMessageAttachmentObject(msg.attachment);
+                                        }
+                                      }}
                                       className="p-1 text-[var(--bc-text-muted)] hover:text-rose-400 cursor-pointer"
                                     >
                                       <Trash2 className="w-3 h-3" />
@@ -428,7 +466,23 @@ export function GroupsView({
                   <div ref={bottomRef} />
                 </div>
 
-                {error && <p className="px-5 py-2 text-xs text-rose-400">{error}</p>}
+                <UploadStatusBar
+                  uploading={uploadingFile}
+                  fileName={uploadingFileName}
+                  progress={uploadProgress}
+                  error={error}
+                  canRetry={Boolean(pendingRetryFile && pendingRetryFile.groupId === activeGroup.id)}
+                  onCancel={() => uploadCancelRef.current?.()}
+                  onRetry={() => {
+                    if (pendingRetryFile && pendingRetryFile.groupId === activeGroup.id) {
+                      void handleUploadFile(pendingRetryFile.file);
+                    }
+                  }}
+                  onDismissError={() => {
+                    setError(null);
+                    setPendingRetryFile(null);
+                  }}
+                />
 
                 <form
                   onSubmit={handleSend}
@@ -437,6 +491,7 @@ export function GroupsView({
                   <input
                     ref={fileInputRef}
                     type="file"
+                    accept="image/*,video/*,.pdf,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.rtf,.zip,.7z,.tar,.gz,.mp3,.wav,.m4a,.ogg"
                     className="hidden"
                     onChange={(e) => {
                       const f = e.target.files?.[0];
@@ -446,8 +501,9 @@ export function GroupsView({
                   />
                   <button
                     type="button"
+                    disabled={uploadingFile}
                     onClick={() => fileInputRef.current?.click()}
-                    className="p-2.5 rounded-xl border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)] cursor-pointer"
+                    className="p-2.5 rounded-xl border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)] cursor-pointer disabled:opacity-50"
                   >
                     <Paperclip className="w-4 h-4" />
                   </button>

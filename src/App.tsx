@@ -8,6 +8,7 @@ import { AuthScreen } from './components/auth/AuthScreen';
 import { OnboardingScreen } from './components/auth/OnboardingScreen';
 import { VerifyEmailScreen } from './components/auth/VerifyEmailScreen';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
+import { DesktopStorageSetupModal } from './components/desktop/DesktopStorageSetupModal';
 import { MainWorkspace } from './components/shell/MainWorkspace';
 import { StartupScreen } from './components/startup/StartupScreen';
 import { WelcomeModal } from './components/startup/WelcomeModal';
@@ -82,6 +83,7 @@ function BetterChatRouter() {
           onClose={() => void dismissWelcome()}
         />
       )}
+      <DesktopStorageSetupModal enabled={Boolean(profile) && !showWelcome} />
       <UpdateModal />
     </>
   );

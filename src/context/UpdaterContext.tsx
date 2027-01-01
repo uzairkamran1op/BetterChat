@@ -94,6 +94,7 @@ interface UpdaterContextValue {
   dismissModal: () => void;
   checkForUpdates: () => Promise<void>;
   downloadUpdate: () => Promise<void>;
+  cancelDownload: () => Promise<void>;
   quitAndInstall: () => Promise<void>;
   setAutoCheckEnabled: (enabled: boolean) => Promise<void>;
   openReleasesPage: (url?: string) => Promise<void>;
@@ -247,6 +248,14 @@ export function UpdaterProvider({ children }: { children: ReactNode }) {
     if (next) setState(next);
   }, []);
 
+  const cancelDownload = useCallback(async () => {
+    const bridge = getDesktopUpdater();
+    if (!bridge?.cancelDownload) return;
+    await bridge.cancelDownload();
+    const next = await bridge.getState().catch(() => null);
+    if (next) setState(next);
+  }, []);
+
   const quitAndInstall = useCallback(async () => {
     const bridge = getDesktopUpdater();
     if (!bridge) return;
@@ -325,6 +334,7 @@ export function UpdaterProvider({ children }: { children: ReactNode }) {
       dismissModal,
       checkForUpdates,
       downloadUpdate,
+      cancelDownload,
       quitAndInstall,
       setAutoCheckEnabled,
       openReleasesPage,
@@ -336,6 +346,7 @@ export function UpdaterProvider({ children }: { children: ReactNode }) {
       dismissModal,
       checkForUpdates,
       downloadUpdate,
+      cancelDownload,
       quitAndInstall,
       setAutoCheckEnabled,
       openReleasesPage,

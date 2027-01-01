@@ -10,6 +10,7 @@ export function UpdateModal() {
     modalOpen,
     dismissModal,
     downloadUpdate,
+    cancelDownload,
     quitAndInstall,
     checkForUpdates,
     openReleasesPage,
@@ -157,6 +158,16 @@ export function UpdateModal() {
 
           {/* Actions */}
           <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 pt-2">
+            {state.status === 'downloading' && (
+              <button
+                type="button"
+                onClick={() => void cancelDownload()}
+                className="w-full sm:w-auto px-4 py-2.5 rounded-xl text-sm font-medium border border-white/15 text-zinc-300 hover:text-white hover:bg-white/5 transition-colors cursor-pointer"
+              >
+                Cancel Download
+              </button>
+            )}
+
             {!isBusy && (
               <button
                 type="button"

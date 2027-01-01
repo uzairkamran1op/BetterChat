@@ -157,6 +157,9 @@ jobs:
       - name: Install Electron and electron-builder
         run: npm install --no-save --legacy-peer-deps electron electron-builder
 
+      - name: Verify Windows DPAPI safeStorage and S3 cold-start initialization
+        run: npx electron scripts/verify-windows-dpapi-storage.cjs
+
       - name: Ensure official BetterChat Windows icon assets exist
         run: node scripts/generate-windows-icon.cjs
 
@@ -249,6 +252,86 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: npx electron-builder --win nsis portable --x64 --config electron-builder.json --publish never
 
+      - name: Verify packaged app.asar UI modules and zero embedded secrets
+        run: node scripts/verify-packaged-windows-asar.cjs
+
+      - name: Verify packaged NSIS and Portable EXEs (Windows DPAPI, S3 init, E2EE)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $pkg = Get-Content -Path "package.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $ver = ([string]$pkg.version).Trim()
+          $nsisInstaller = [System.IO.Path]::GetFullPath((Join-Path $PWD.Path "release/BetterChat-$ver-x64.exe"))
+          $portableExe = [System.IO.Path]::GetFullPath((Join-Path $PWD.Path "release/BetterChat-Portable-$ver.exe"))
+          $nsisInstallDir = Join-Path $env:RUNNER_TEMP "BetterChatNsisVerify"
+          $nsisReport = Join-Path $env:RUNNER_TEMP "nsis-smoke-report.json"
+          $portableReport = Join-Path $env:RUNNER_TEMP "portable-smoke-report.json"
+
+          if (Test-Path $nsisInstallDir) { Remove-Item -Recurse -Force $nsisInstallDir }
+          if (Test-Path $nsisReport) { Remove-Item -Force $nsisReport }
+          if (Test-Path $portableReport) { Remove-Item -Force $portableReport }
+
+          try {
+            Write-Host "Silently installing NSIS build to $nsisInstallDir..."
+            $installProc = Start-Process -FilePath $nsisInstaller -ArgumentList "/S", "/D=$nsisInstallDir" -Wait -PassThru
+            if ($installProc.ExitCode -ne 0) {
+              Write-Error "NSIS silent install failed with exit code $($installProc.ExitCode)"
+              exit 1
+            }
+
+            $installedExe = Join-Path $nsisInstallDir "BetterChat.exe"
+            if (-not (Test-Path $installedExe -PathType Leaf)) {
+              Write-Error "Installed BetterChat.exe was not found at $installedExe after NSIS silent install."
+              exit 1
+            }
+
+            Write-Host "Running packaged NSIS BetterChat.exe smoke verification..."
+            $env:BETTERCHAT_WINDOWS_SMOKE_OUT = $nsisReport
+            $nsisRun = Start-Process -FilePath $installedExe -Wait -PassThru
+            Remove-Item Env:BETTERCHAT_WINDOWS_SMOKE_OUT -ErrorAction SilentlyContinue
+            if ($nsisRun.ExitCode -ne 0 -or -not (Test-Path $nsisReport)) {
+              if (Test-Path $nsisReport) { Get-Content $nsisReport -Raw | Write-Host }
+              Write-Error "Packaged NSIS BetterChat.exe smoke check failed (exit $($nsisRun.ExitCode))."
+              exit 1
+            }
+            $nsisJson = Get-Content $nsisReport -Raw | ConvertFrom-Json
+            Write-Host "NSIS smoke report: $($nsisJson | ConvertTo-Json -Compress)"
+            if (-not ($nsisJson.ok -and $nsisJson.isPackaged -and (-not $nsisJson.isPortable) -and $nsisJson.safeStorageAvailable -and (-not $nsisJson.vaultContainsPlaintext) -and $nsisJson.s3ClientInitFromEncryptedVaultOk -and $nsisJson.e2eeRoundtripOk)) {
+              Write-Error "Packaged NSIS smoke assertions failed!"
+              exit 1
+            }
+
+            Write-Host "Running packaged Portable BetterChat-Portable-$ver.exe smoke verification..."
+            $env:BETTERCHAT_WINDOWS_SMOKE_OUT = $portableReport
+            $portableRun = Start-Process -FilePath $portableExe -Wait -PassThru
+            Remove-Item Env:BETTERCHAT_WINDOWS_SMOKE_OUT -ErrorAction SilentlyContinue
+            if ($portableRun.ExitCode -ne 0 -or -not (Test-Path $portableReport)) {
+              if (Test-Path $portableReport) { Get-Content $portableReport -Raw | Write-Host }
+              Write-Error "Packaged Portable EXE smoke check failed (exit $($portableRun.ExitCode))."
+              exit 1
+            }
+            $portableJson = Get-Content $portableReport -Raw | ConvertFrom-Json
+            Write-Host "Portable smoke report: $($portableJson | ConvertTo-Json -Compress)"
+            if (-not ($portableJson.ok -and $portableJson.isPackaged -and $portableJson.isPortable -and $portableJson.safeStorageAvailable -and (-not $portableJson.vaultContainsPlaintext) -and $portableJson.s3ClientInitFromEncryptedVaultOk -and $portableJson.e2eeRoundtripOk)) {
+              Write-Error "Packaged Portable EXE smoke assertions failed!"
+              exit 1
+            }
+
+            "## Packaged Windows DPAPI & E2EE Verification" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
+            "- NSIS Installed Build: DPAPI=$($nsisJson.safeStorageAvailable), Plaintext=$($nsisJson.vaultContainsPlaintext), S3Init=$($nsisJson.s3ClientInitFromEncryptedVaultOk), E2EE=$($nsisJson.e2eeRoundtripOk)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
+            "- Portable Build: DPAPI=$($portableJson.safeStorageAvailable), Plaintext=$($portableJson.vaultContainsPlaintext), S3Init=$($portableJson.s3ClientInitFromEncryptedVaultOk), E2EE=$($portableJson.e2eeRoundtripOk)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
+          } finally {
+            Remove-Item Env:BETTERCHAT_WINDOWS_SMOKE_OUT -ErrorAction SilentlyContinue
+            $uninstaller = Join-Path $nsisInstallDir "Uninstall BetterChat.exe"
+            if (Test-Path $uninstaller) {
+              Start-Process -FilePath $uninstaller -ArgumentList "/S" -Wait -ErrorAction SilentlyContinue | Out-Null
+            }
+            if (Test-Path $nsisInstallDir) { Remove-Item -Recurse -Force $nsisInstallDir -ErrorAction SilentlyContinue }
+            if (Test-Path $nsisReport) { Remove-Item -Force $nsisReport -ErrorAction SilentlyContinue }
+            if (Test-Path $portableReport) { Remove-Item -Force $portableReport -ErrorAction SilentlyContinue }
+          }
+
       - name: Verify official app icon and generated Windows release assets
         shell: pwsh
         run: |
@@ -306,29 +389,41 @@ jobs:
             Write-Host "Packaged Chromium locales ($($localeFiles.Count)): $($localeFiles.Name -join ', ')"
           }
 
-      - name: Upload BetterChat-1.0.0-x64.exe artifact
+      - name: Resolve release version
+        id: pkg_meta
+        shell: pwsh
+        run: |
+          $pkg = Get-Content -Path "package.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $ver = ([string]$pkg.version).Trim()
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            Write-Error "Missing version in package.json."
+            exit 1
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+
+      - name: Upload BetterChat NSIS installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BetterChat-1.0.0-x64
-          path: release/BetterChat-1.0.0-x64.exe
+          name: BetterChat-${{ steps.pkg_meta.outputs.version }}-x64
+          path: release/BetterChat-${{ steps.pkg_meta.outputs.version }}-x64.exe
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload BetterChat-Portable-1.0.0.exe artifact
+      - name: Upload BetterChat Portable executable artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BetterChat-Portable-1.0.0
-          path: release/BetterChat-Portable-1.0.0.exe
+          name: BetterChat-Portable-${{ steps.pkg_meta.outputs.version }}
+          path: release/BetterChat-Portable-${{ steps.pkg_meta.outputs.version }}.exe
           if-no-files-found: error
           retention-days: 30
 
       - name: Upload auto-update metadata artifact (latest.yml & blockmap)
         uses: actions/upload-artifact@v4
         with:
-          name: BetterChat-Updater-Metadata-1.0.0
+          name: BetterChat-Updater-Metadata-${{ steps.pkg_meta.outputs.version }}
           path: |
             release/latest.yml
-            release/BetterChat-1.0.0-x64.exe.blockmap
+            release/BetterChat-${{ steps.pkg_meta.outputs.version }}-x64.exe.blockmap
           if-no-files-found: error
           retention-days: 30
 

@@ -15,7 +15,6 @@ import {
   Check,
   CheckCheck,
   Clock,
-  FileText,
   Lock,
   Paperclip,
   Pencil,
@@ -44,13 +43,17 @@ import {
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import {
   createDirectMessageId,
+  deleteMessageAttachmentObject,
   sendDirectMessageEncrypted,
   uploadAttachment,
+  type UploadProgressState,
 } from '../../lib/firestoreService';
 import { isTestFriendUid, sendTestFriendEncryptedReply } from '../../lib/testFriend';
 import { formatRelativeDate, formatShortTime } from '../../lib/validation';
 import type { Conversation, DirectMessage, UserProfile } from '../../types';
+import { AttachmentCard } from '../common/AttachmentCard';
 import { Avatar } from '../common/Avatar';
+import { UploadStatusBar } from '../common/UploadStatusBar';
 
 interface MessagesViewProps {
   currentProfile: UserProfile;
@@ -93,6 +96,13 @@ export function MessagesView({
   const [optimisticMessages, setOptimisticMessages] = useState<OptimisticMessage[]>([]);
   const [composer, setComposer] = useState('');
   const [uploadingFile, setUploadingFile] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
+  const [uploadingFileName, setUploadingFileName] = useState<string | undefined>(undefined);
+  const [pendingRetryUpload, setPendingRetryUpload] = useState<{
+    file: File;
+    caption: string;
+    conversationId: string;
+  } | null>(null);
   const [replyTo, setReplyTo] = useState<DirectMessage | null>(null);
   const [editingMsg, setEditingMsg] = useState<DirectMessage | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -104,6 +114,7 @@ export function MessagesView({
   const typingTimeoutRef = useRef<number | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadCancelRef = useRef<(() => void) | null>(null);
   const markedReadIdsRef = useRef<Set<string>>(new Set());
   const inflightDecryptRef = useRef<Set<string>>(new Set());
   const activeConvIdRef = useRef<string | null>(null);
@@ -494,20 +505,36 @@ export function MessagesView({
     setOptimisticMessages((prev) => prev.filter((o) => o.id !== id));
   };
 
-  const handleFileSelected = async (file: File) => {
+  const handleFileSelected = async (file: File, overrideCaption?: string) => {
     if (!activeConv || !peerProfile) return;
+    const convId = activeConv.id;
+    const caption = overrideCaption ?? (composer.trim() || `Shared ${file.name}`);
     setUploadErr(null);
     setUploadingFile(true);
+    setUploadingFileName(file.name);
+    setUploadProgress({
+      phase: activeConv.e2eeEnabled ? 'encrypting' : 'uploading',
+      bytesTransferred: 0,
+      totalBytes: file.size,
+      percent: 0,
+    });
+    setPendingRetryUpload({ file, caption, conversationId: convId });
     try {
-      const attachment = await uploadAttachment(
-        `encrypted_attachments/${activeConv.id}`,
+      const attachment = await uploadAttachment({
+        scope: 'dm',
+        targetId: convId,
         file,
-        activeConv.e2eeEnabled,
-      );
-      const caption = composer.trim() || `Shared ${file.name}`;
-      setComposer('');
+        encrypt: activeConv.e2eeEnabled,
+        senderKeys: deviceKeys,
+        recipientPublicIdentityKey: peerProfile.publicIdentityKey,
+        onProgress: setUploadProgress,
+        onTaskCreated: (cancel) => {
+          uploadCancelRef.current = cancel;
+        },
+      });
+      if (!overrideCaption) setComposer('');
       await sendDirectMessageEncrypted({
-        conversationId: activeConv.id,
+        conversationId: convId,
         senderProfile: currentProfile,
         recipientProfile: peerProfile,
         text: caption,
@@ -515,10 +542,14 @@ export function MessagesView({
         e2eeEnabled: activeConv.e2eeEnabled,
         attachment,
       });
+      setPendingRetryUpload(null);
     } catch (err) {
       setUploadErr(err instanceof Error ? err.message : 'File upload failed.');
     } finally {
+      uploadCancelRef.current = null;
       setUploadingFile(false);
+      setUploadProgress(null);
+      setUploadingFileName(undefined);
     }
   };
 
@@ -533,6 +564,9 @@ export function MessagesView({
       deleted: true,
       updatedAt: serverTimestamp(),
     });
+    if (msg.attachment?.storageKey) {
+      void deleteMessageAttachmentObject(msg.attachment);
+    }
   };
 
   const handleTogglePin = async (msg: DirectMessage) => {
@@ -871,16 +905,17 @@ export function MessagesView({
                               </button>
                             )}
                             {msg.attachment && !msg.deleted && (
-                              <a
-                                href={msg.attachment.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="mt-2 flex items-center gap-2 text-xs underline underline-offset-2 opacity-90"
-                              >
-                                <FileText className="w-3.5 h-3.5 shrink-0" />
-                                <span className="truncate">{msg.attachment.name}</span>
-                                {msg.attachment.encrypted && <Lock className="w-3 h-3 shrink-0" />}
-                              </a>
+                              <AttachmentCard
+                                attachment={msg.attachment}
+                                senderId={msg.senderId}
+                                currentUid={currentProfile.uid}
+                                deviceKeys={deviceKeys}
+                                senderSigningKey={
+                                  msg.senderId === currentProfile.uid
+                                    ? currentProfile.publicSigningKey
+                                    : peerProfile.publicSigningKey
+                                }
+                              />
                             )}
                             <div
                               className={`mt-1 flex items-center gap-1.5 text-[10px] font-mono tabular-nums ${
@@ -1053,11 +1088,26 @@ export function MessagesView({
               </div>
             )}
 
-            {uploadErr && (
-              <p className="px-5 py-2 text-xs text-rose-400 border-t border-[var(--bc-border)] bg-[var(--bc-surface)]">
-                {uploadErr}
-              </p>
-            )}
+            <UploadStatusBar
+              uploading={uploadingFile}
+              fileName={uploadingFileName}
+              progress={uploadProgress}
+              error={uploadErr}
+              encrypted={canEncryptActive}
+              canRetry={Boolean(
+                pendingRetryUpload && pendingRetryUpload.conversationId === activeConv.id,
+              )}
+              onCancel={() => uploadCancelRef.current?.()}
+              onRetry={() => {
+                if (pendingRetryUpload && pendingRetryUpload.conversationId === activeConv.id) {
+                  void handleFileSelected(pendingRetryUpload.file, pendingRetryUpload.caption);
+                }
+              }}
+              onDismissError={() => {
+                setUploadErr(null);
+                setPendingRetryUpload(null);
+              }}
+            />
 
             {/* Composer */}
             <form
@@ -1067,6 +1117,7 @@ export function MessagesView({
               <input
                 ref={fileInputRef}
                 type="file"
+                accept="image/*,video/*,.pdf,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.rtf,.zip,.7z,.tar,.gz,.mp3,.wav,.m4a,.ogg"
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];

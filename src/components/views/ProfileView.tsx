@@ -1,9 +1,9 @@
-import { useRef, useState } from 'react';
-import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Loader2, ShieldCheck, Upload } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
-import { storage } from '../../lib/firebase';
-import { fullNameSchema, usernameSchema, validateUploadFile } from '../../lib/validation';
+import { uploadProfileMedia } from '../../lib/firestoreService';
+import { isAltareMediaPointer, resolveMediaUrl } from '../../lib/storageApi';
+import { fullNameSchema, isSafeHttpUrl, usernameSchema } from '../../lib/validation';
 import { DEFAULT_BANNER_IMAGE, type PresenceState } from '../../types';
 import { Avatar } from '../common/Avatar';
 
@@ -22,19 +22,36 @@ export function ProfileView() {
 
   const avatarInput = useRef<HTMLInputElement | null>(null);
   const bannerInput = useRef<HTMLInputElement | null>(null);
+  const [resolvedBanner, setResolvedBanner] = useState<string>(DEFAULT_BANNER_IMAGE);
+
+  useEffect(() => {
+    let active = true;
+    const raw = profile?.bannerUrl;
+    if (!raw) {
+      setResolvedBanner(DEFAULT_BANNER_IMAGE);
+      return;
+    }
+    if (!isAltareMediaPointer(raw)) {
+      setResolvedBanner(isSafeHttpUrl(raw) ? raw : DEFAULT_BANNER_IMAGE);
+      return;
+    }
+    void resolveMediaUrl(raw).then((signed) => {
+      if (!active) return;
+      setResolvedBanner(signed && isSafeHttpUrl(signed) ? signed : DEFAULT_BANNER_IMAGE);
+    });
+    return () => {
+      active = false;
+    };
+  }, [profile?.bannerUrl]);
 
   if (!profile || !user) return null;
 
   const handleImageUpload = async (file: File, kind: 'avatar' | 'banner') => {
-    const err = validateUploadFile(file);
-    if (err) return setFeedback({ type: 'err', text: err });
     if (kind === 'avatar') setUploadingAvatar(true);
     else setUploadingBanner(true);
     setFeedback(null);
     try {
-      const storageRef = ref(storage, `users/${user.uid}/${kind}_${Date.now()}`);
-      await uploadBytes(storageRef, file);
-      const url = await getDownloadURL(storageRef);
+      const url = await uploadProfileMedia(user.uid, file, kind);
       await updateUserProfile(kind === 'avatar' ? { avatarUrl: url } : { bannerUrl: url });
       setFeedback({ type: 'ok', text: `${kind === 'avatar' ? 'Profile picture' : 'Banner'} updated.` });
     } catch (e) {
@@ -84,7 +101,7 @@ export function ProfileView() {
         <div className="rounded-2xl border border-[var(--bc-border)] bg-[var(--bc-surface)] overflow-hidden">
           <div className="relative h-40">
             <img
-              src={profile.bannerUrl || DEFAULT_BANNER_IMAGE}
+              src={resolvedBanner}
               alt="Profile banner"
               referrerPolicy="no-referrer"
               className="w-full h-full object-cover"

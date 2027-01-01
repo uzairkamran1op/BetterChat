@@ -491,6 +491,16 @@ export async function decryptDirectMessage(
   }
 }
 
+export interface AttachmentKeyPayload {
+  v: 1;
+  keyB64: string;
+  ivB64: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  category: 'image' | 'video' | 'document';
+}
+
 export async function encryptAttachmentBytes(
   fileBytes: ArrayBuffer,
 ): Promise<{ encryptedBlob: Blob; ivB64: string; keyB64: string }> {
@@ -507,4 +517,67 @@ export async function encryptAttachmentBytes(
     ivB64: arrayBufferToBase64(iv.buffer),
     keyB64: arrayBufferToBase64(rawKey),
   };
+}
+
+export async function decryptAttachmentBytes(
+  encryptedBytes: ArrayBuffer,
+  keyB64: string,
+  ivB64: string,
+): Promise<ArrayBuffer> {
+  const symKey = await crypto.subtle.importKey(
+    'raw',
+    base64ToArrayBuffer(keyB64),
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['decrypt'],
+  );
+  return crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: base64ToArrayBuffer(ivB64) },
+    symKey,
+    encryptedBytes,
+  );
+}
+
+export async function wrapAttachmentKeyEnvelope(
+  payload: AttachmentKeyPayload,
+  senderBundle: StoredDeviceKeyBundle,
+  recipientPublicIdentityKeyB64: string,
+): Promise<EncryptedEnvelope> {
+  return encryptDirectMessage(
+    JSON.stringify(payload),
+    senderBundle,
+    recipientPublicIdentityKeyB64,
+  );
+}
+
+export async function unwrapAttachmentKeyEnvelope(
+  envelope: EncryptedEnvelope,
+  senderId: string,
+  currentUid: string,
+  myBundle: StoredDeviceKeyBundle,
+  senderPublicSigningKeyB64?: string,
+): Promise<{ payload: AttachmentKeyPayload; signatureValid: boolean } | null> {
+  const res = await decryptDirectMessage(
+    {
+      senderId,
+      ciphertext: envelope.ciphertext,
+      iv: envelope.iv,
+      senderEphemeralPubKey: envelope.senderEphemeralPubKey,
+      signature: envelope.signature,
+      senderCiphertext: envelope.senderCiphertext,
+      senderIv: envelope.senderIv,
+    },
+    currentUid,
+    myBundle,
+    senderPublicSigningKeyB64,
+  );
+
+  if (res.failed) return null;
+  try {
+    const parsed = JSON.parse(res.text) as AttachmentKeyPayload;
+    if (!parsed?.keyB64 || !parsed?.ivB64) return null;
+    return { payload: parsed, signatureValid: res.signatureValid };
+  } catch {
+    return null;
+  }
 }

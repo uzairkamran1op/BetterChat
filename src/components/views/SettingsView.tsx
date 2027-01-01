@@ -4,8 +4,11 @@ import {
   Accessibility,
   ArrowDownToLine,
   Bell,
+  CheckCircle2,
   ExternalLink,
+  HardDrive,
   Info,
+  KeyRound,
   Loader2,
   LogOut,
   Palette,
@@ -18,6 +21,16 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { useUpdater } from '../../context/UpdaterContext';
 import { db } from '../../lib/firebase';
+import {
+  clearDesktopStorageCredentials,
+  DESKTOP_STORAGE_UPDATED_EVENT,
+  getDesktopStorageStatus,
+  isDesktopStorageSupported,
+  requestDesktopStorageSetupOpen,
+  testDesktopStorageConnection,
+  type DesktopConnectionResult,
+  type DesktopStorageStatus,
+} from '../../lib/storageApi';
 import {
   BETTERCHAT_BRAND,
   type AccentOption,
@@ -53,6 +66,7 @@ export function SettingsView() {
     state: updater,
     checkForUpdates,
     downloadUpdate,
+    cancelDownload,
     quitAndInstall,
     setAutoCheckEnabled,
     openReleasesPage,
@@ -63,6 +77,26 @@ export function SettingsView() {
   const [devices, setDevices] = useState<DeviceRecord[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const isDesktopStorage = isDesktopStorageSupported();
+  const [desktopStorageStatus, setDesktopStorageStatus] = useState<DesktopStorageStatus | null>(null);
+  const [desktopConnCheck, setDesktopConnCheck] = useState<DesktopConnectionResult | null>(null);
+  const [testingDesktopConn, setTestingDesktopConn] = useState(false);
+
+  useEffect(() => {
+    if (!isDesktopStorage || tab !== 'security') return;
+    void getDesktopStorageStatus().then(setDesktopStorageStatus);
+    const handleUpdated = (evt: Event) => {
+      const next = (evt as CustomEvent<DesktopStorageStatus>).detail;
+      if (next) {
+        setDesktopStorageStatus(next);
+        setDesktopConnCheck(null);
+      } else {
+        void getDesktopStorageStatus().then(setDesktopStorageStatus);
+      }
+    };
+    window.addEventListener(DESKTOP_STORAGE_UPDATED_EVENT, handleUpdated);
+    return () => window.removeEventListener(DESKTOP_STORAGE_UPDATED_EVENT, handleUpdated);
+  }, [isDesktopStorage, tab]);
 
   useEffect(() => {
     if (!user || tab !== 'security') return;
@@ -412,6 +446,127 @@ export function SettingsView() {
                   </div>
                 )}
               </div>
+
+              {isDesktopStorage && (
+                <div className="rounded-2xl border border-[var(--bc-border)] bg-[var(--bc-surface)] p-6 space-y-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <HardDrive className="w-5 h-5 text-[var(--bc-text-secondary)] shrink-0" />
+                      <div>
+                        <h3 className="font-display text-sm font-semibold">
+                          Windows Attachment Storage (Altare U3)
+                        </h3>
+                        <p className="text-xs text-[var(--bc-text-muted)]">
+                          Private bucket <span className="font-mono">{desktopStorageStatus?.bucket || 'betterchat-attachments'}</span> via{' '}
+                          <span className="font-mono">u3.altare.global</span>
+                        </p>
+                      </div>
+                    </div>
+                    <span
+                      className={`inline-flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-1 rounded-full border ${
+                        desktopStorageStatus?.configured
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                          : 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+                      }`}
+                    >
+                      {desktopStorageStatus?.configured ? (
+                        <>
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>
+                            {desktopStorageStatus.source === 'safeStorage'
+                              ? 'Encrypted (Windows DPAPI)'
+                              : 'Environment Key Active'}
+                          </span>
+                        </>
+                      ) : (
+                        <span>Not Configured</span>
+                      )}
+                    </span>
+                  </div>
+
+                  {desktopConnCheck && (
+                    <div
+                      className={`p-3 rounded-xl border text-xs ${
+                        desktopConnCheck.ok
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                          : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+                      }`}
+                    >
+                      {desktopConnCheck.message}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => requestDesktopStorageSetupOpen()}
+                      className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[var(--bc-accent)] text-[var(--bc-accent-fg)] text-xs font-medium hover:opacity-90 cursor-pointer"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                      <span>
+                        {desktopStorageStatus?.configured ? 'Update Credentials' : 'Configure Storage'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={testingDesktopConn}
+                      onClick={async () => {
+                        setTestingDesktopConn(true);
+                        setDesktopConnCheck(null);
+                        try {
+                          const res = await testDesktopStorageConnection();
+                          setDesktopConnCheck(res);
+                          const refreshed = await getDesktopStorageStatus();
+                          setDesktopStorageStatus(refreshed);
+                        } catch (err) {
+                          setDesktopConnCheck({
+                            ok: false,
+                            httpStatus: 0,
+                            code: 'desktop/test-failed',
+                            message: err instanceof Error ? err.message : 'Unable to test connection.',
+                          });
+                        } finally {
+                          setTestingDesktopConn(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-[var(--bc-border)] text-xs font-medium hover:bg-[var(--bc-surface-muted)] disabled:opacity-50 cursor-pointer"
+                    >
+                      {testingDesktopConn ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      <span>Test Connection</span>
+                    </button>
+
+                    {desktopStorageStatus?.source === 'safeStorage' && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const next = await clearDesktopStorageCredentials();
+                            setDesktopStorageStatus(next);
+                            setDesktopConnCheck(null);
+                            setNotice('Saved Altare U3 credentials removed from this Windows device.');
+                          } catch (err) {
+                            setDesktopConnCheck({
+                              ok: false,
+                              httpStatus: 0,
+                              code: 'desktop/clear-failed',
+                              message: err instanceof Error ? err.message : 'Unable to remove saved keys.',
+                            });
+                          }
+                        }}
+                        className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-rose-500/30 text-rose-400 text-xs hover:bg-rose-500/10 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Remove Local Keys</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -545,6 +700,16 @@ export function SettingsView() {
                       Update Now
                       {updater.downloadSize ? ` (${formatBytes(updater.downloadSize)})` : ''}
                     </span>
+                  </button>
+                )}
+
+                {updater.status === 'downloading' && (
+                  <button
+                    type="button"
+                    onClick={() => void cancelDownload()}
+                    className="px-4 py-2 rounded-xl text-xs font-medium border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)] cursor-pointer"
+                  >
+                    Cancel Download
                   </button>
                 )}
 

@@ -17,7 +17,6 @@ import {
   Check,
   Compass,
   Copy,
-  FileText,
   Hash,
   LogOut,
   Megaphone,
@@ -34,14 +33,18 @@ import { db } from '../../lib/firebase';
 import {
   createServer,
   createServerChannel,
+  deleteMessageAttachmentObject,
   fetchMultipleProfiles,
   joinPublicServer,
   joinServerByInvite,
   uploadAttachment,
+  type UploadProgressState,
 } from '../../lib/firestoreService';
 import { channelNameSchema, formatShortTime, serverNameSchema } from '../../lib/validation';
 import type { Channel, Server, ServerMember, SharedMessage, UserProfile } from '../../types';
+import { AttachmentCard } from '../common/AttachmentCard';
 import { Avatar } from '../common/Avatar';
+import { UploadStatusBar } from '../common/UploadStatusBar';
 
 interface ServersViewProps {
   currentProfile: UserProfile;
@@ -83,8 +86,17 @@ export function ServersView({
   const [chCategory, setChCategory] = useState('Text Channels');
   const [chTopic, setChTopic] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
+  const [uploadingFileName, setUploadingFileName] = useState<string | undefined>(undefined);
+  const [pendingRetryFile, setPendingRetryFile] = useState<{
+    file: File;
+    serverId: string;
+    channelId: string;
+  } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadCancelRef = useRef<(() => void) | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const activeServer = useMemo(
@@ -269,10 +281,31 @@ export function ServersView({
 
   const handleUploadFile = async (file: File) => {
     if (!activeServer || !activeChannel) return;
+    const serverId = activeServer.id;
+    const channelId = activeChannel.id;
+    setError(null);
+    setUploadingFile(true);
+    setUploadingFileName(file.name);
+    setUploadProgress({
+      phase: 'uploading',
+      bytesTransferred: 0,
+      totalBytes: file.size,
+      percent: 0,
+    });
+    setPendingRetryFile({ file, serverId, channelId });
     try {
-      const attachment = await uploadAttachment(`servers/${activeServer.id}`, file, false);
+      const attachment = await uploadAttachment({
+        scope: 'server',
+        targetId: serverId,
+        file,
+        encrypt: false,
+        onProgress: setUploadProgress,
+        onTaskCreated: (cancel) => {
+          uploadCancelRef.current = cancel;
+        },
+      });
       await addDoc(
-        collection(db, 'servers', activeServer.id, 'channels', activeChannel.id, 'messages'),
+        collection(db, 'servers', serverId, 'channels', channelId, 'messages'),
         {
           senderId: currentProfile.uid,
           text: `Shared ${file.name}`,
@@ -284,8 +317,14 @@ export function ServersView({
           updatedAt: serverTimestamp(),
         },
       );
+      setPendingRetryFile(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Upload failed.');
+    } finally {
+      uploadCancelRef.current = null;
+      setUploadingFile(false);
+      setUploadProgress(null);
+      setUploadingFileName(undefined);
     }
   };
 
@@ -554,26 +593,27 @@ export function ServersView({
                               {msg.deleted ? 'Message deleted' : msg.text}
                             </p>
                             {msg.attachment && !msg.deleted && (
-                              <a
-                                href={msg.attachment.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1.5 text-xs underline text-[var(--bc-text-secondary)]"
-                              >
-                                <FileText className="w-3.5 h-3.5" />
-                                <span>{msg.attachment.name}</span>
-                              </a>
+                              <AttachmentCard
+                                attachment={msg.attachment}
+                                senderId={msg.senderId}
+                                currentUid={currentProfile.uid}
+                                deviceKeys={null}
+                                compact
+                              />
                             )}
                           </div>
                           {canDel && !msg.deleted && activeChannel && (
                             <button
                               type="button"
-                              onClick={() =>
+                              onClick={() => {
                                 void updateDoc(
                                   doc(db, 'servers', activeServer.id, 'channels', activeChannel.id, 'messages', msg.id),
                                   { deleted: true, updatedAt: serverTimestamp() },
-                                )
-                              }
+                                );
+                                if (msg.attachment?.storageKey) {
+                                  void deleteMessageAttachmentObject(msg.attachment);
+                                }
+                              }}
                               className="opacity-0 group-hover:opacity-100 p-1 text-[var(--bc-text-muted)] hover:text-rose-400 cursor-pointer"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -586,7 +626,31 @@ export function ServersView({
                   <div ref={bottomRef} />
                 </div>
 
-                {error && <p className="px-5 py-2 text-xs text-rose-400">{error}</p>}
+                <UploadStatusBar
+                  uploading={uploadingFile}
+                  fileName={uploadingFileName}
+                  progress={uploadProgress}
+                  error={error}
+                  canRetry={Boolean(
+                    pendingRetryFile &&
+                      pendingRetryFile.serverId === activeServer.id &&
+                      pendingRetryFile.channelId === activeChannel?.id,
+                  )}
+                  onCancel={() => uploadCancelRef.current?.()}
+                  onRetry={() => {
+                    if (
+                      pendingRetryFile &&
+                      pendingRetryFile.serverId === activeServer.id &&
+                      pendingRetryFile.channelId === activeChannel?.id
+                    ) {
+                      void handleUploadFile(pendingRetryFile.file);
+                    }
+                  }}
+                  onDismissError={() => {
+                    setError(null);
+                    setPendingRetryFile(null);
+                  }}
+                />
 
                 <form
                   onSubmit={handleSendMessage}
@@ -595,6 +659,7 @@ export function ServersView({
                   <input
                     ref={fileInputRef}
                     type="file"
+                    accept="image/*,video/*,.pdf,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.rtf,.zip,.7z,.tar,.gz,.mp3,.wav,.m4a,.ogg"
                     className="hidden"
                     onChange={(e) => {
                       const f = e.target.files?.[0];
@@ -604,8 +669,9 @@ export function ServersView({
                   />
                   <button
                     type="button"
+                    disabled={uploadingFile}
                     onClick={() => fileInputRef.current?.click()}
-                    className="p-2.5 rounded-xl border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)] cursor-pointer"
+                    className="p-2.5 rounded-xl border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)] cursor-pointer disabled:opacity-50"
                   >
                     <Paperclip className="w-4 h-4" />
                   </button>

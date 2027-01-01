@@ -30,7 +30,6 @@ import {
   writeBatch,
   deleteDoc,
 } from 'firebase/firestore';
-import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import {
   clearE2eeSessionCaches,
   getOrCreateDeviceKeys,
@@ -43,8 +42,8 @@ import {
   googleProvider,
   handleFirestoreError,
   OperationType,
-  storage,
 } from '../lib/firebase';
+import { uploadProfileMedia } from '../lib/firestoreService';
 import {
   DEFAULT_USER_SETTINGS,
   type PrivateAccount,
@@ -415,9 +414,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       let avatarUrl: string | undefined;
       if (avatarFile) {
         try {
-          const storageRef = ref(storage, `users/${cred.user.uid}/avatar_${Date.now()}`);
-          await uploadBytes(storageRef, avatarFile);
-          avatarUrl = await getDownloadURL(storageRef);
+          avatarUrl = await uploadProfileMedia(cred.user.uid, avatarFile, 'avatar');
         } catch {
           // Optional avatar upload failure shouldn't block signup
         }

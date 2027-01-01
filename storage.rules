@@ -2,33 +2,103 @@ rules_version = '2';
 
 service firebase.storage {
   match /b/{bucket}/o {
-    function isSignedIn() {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
       return request.auth != null && request.auth.token.email_verified == true;
     }
 
     function isValidSize(maxBytes) {
-      return request.resource.size < maxBytes;
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= maxBytes;
     }
 
-    match /users/{uid}/{allPaths=**} {
-      allow read: if request.auth != null;
-      allow write: if isSignedIn() && request.auth.uid == uid && isValidSize(8 * 1024 * 1024)
-        && request.resource.contentType.matches('image/.*');
+    function isAllowedImage() {
+      return request.resource.contentType != null
+        && request.resource.contentType.matches('image/(jpeg|png|gif|webp|avif|bmp|x-icon)');
     }
 
-    match /groups/{groupId}/{allPaths=**} {
-      allow read: if isSignedIn();
-      allow write: if isSignedIn() && isValidSize(15 * 1024 * 1024);
+    function isAllowedSharedAttachmentMime() {
+      return request.resource.contentType != null
+        && (
+          request.resource.contentType.matches('image/(jpeg|png|gif|webp|avif|bmp)')
+          || request.resource.contentType.matches('video/(mp4|webm|quicktime|ogg|x-matroska)')
+          || request.resource.contentType.matches('audio/(mpeg|wav|mp4|ogg)')
+          || request.resource.contentType in [
+            'application/pdf',
+            'text/plain',
+            'text/markdown',
+            'text/csv',
+            'application/json',
+            'application/msword',
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'application/vnd.ms-excel',
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'application/vnd.ms-powerpoint',
+            'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+            'application/rtf',
+            'application/zip',
+            'application/x-7z-compressed',
+            'application/x-tar',
+            'application/gzip',
+            'application/octet-stream'
+          ]
+        );
     }
 
-    match /servers/{serverId}/{allPaths=**} {
-      allow read: if isSignedIn();
-      allow write: if isSignedIn() && isValidSize(15 * 1024 * 1024);
+    function isConversationParticipantById(conversationId) {
+      return conversationId.matches('^dm_' + request.auth.uid + '_.+$')
+        || conversationId.matches('^dm_.+_' + request.auth.uid + '$');
     }
 
-    match /encrypted_attachments/{conversationId}/{fileId} {
-      allow read: if isSignedIn();
-      allow write: if isSignedIn() && isValidSize(20 * 1024 * 1024);
+    // Profile avatars and banners: owner write only, safe image MIME, <= 10 MB
+    match /users/{uid}/{fileId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated()
+        && request.auth.uid == uid
+        && isValidSize(10 * 1024 * 1024)
+        && isAllowedImage();
+      allow delete: if isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // Group chat attachments: verified sender-isolated path, immutable objects, <= 16 MB
+    match /groups/{groupId}/{senderUid}/{fileId} {
+      allow read: if isVerifiedUser();
+      allow create: if isVerifiedUser()
+        && request.auth.uid == senderUid
+        && isValidSize(16 * 1024 * 1024)
+        && isAllowedSharedAttachmentMime();
+      allow update: if false;
+      allow delete: if isVerifiedUser() && request.auth.uid == senderUid;
+    }
+
+    // Server channel attachments: verified sender-isolated path, immutable objects, <= 16 MB
+    match /servers/{serverId}/{senderUid}/{fileId} {
+      allow read: if isVerifiedUser();
+      allow create: if isVerifiedUser()
+        && request.auth.uid == senderUid
+        && isValidSize(16 * 1024 * 1024)
+        && isAllowedSharedAttachmentMime();
+      allow update: if false;
+      allow delete: if isVerifiedUser() && request.auth.uid == senderUid;
+    }
+
+    // Direct message attachments: only the two conversation participants can read;
+    // only verified sender can create inside their own senderUid folder; immutable objects; <= 21 MB
+    match /encrypted_attachments/{conversationId}/{senderUid}/{fileId} {
+      allow read: if isVerifiedUser() && isConversationParticipantById(conversationId);
+      allow create: if isVerifiedUser()
+        && request.auth.uid == senderUid
+        && isConversationParticipantById(conversationId)
+        && isValidSize(21 * 1024 * 1024)
+        && isAllowedSharedAttachmentMime();
+      allow update: if false;
+      allow delete: if isVerifiedUser()
+        && request.auth.uid == senderUid
+        && isConversationParticipantById(conversationId);
     }
   }
 }
