@@ -23,4 +23,8 @@ android/capacitor.settings.gradle
 android/app/capacitor.build.gradle
 *.jks
 *.keystore
+*.p12
+*.pfx
+android/keystore.properties
+android/release-keystore*
 

@@ -1,4 +1,6 @@
 import groovy.json.JsonSlurper
+import java.util.Locale
+import java.util.Properties
 
 apply plugin: 'com.android.application'
 
@@ -9,12 +11,66 @@ def bcVersionName = androidMeta.versionName.toString()
 def bcVersionCode = androidMeta.versionCode.toInteger()
 def bcPackageId = androidMeta.packageId.toString()
 
-// Optional release keystore provided via environment variables (CI secrets or local shell)
-def ksPath = System.getenv('ANDROID_KEYSTORE_PATH')
-def ksPassword = System.getenv('ANDROID_KEYSTORE_PASSWORD')
-def ksAlias = System.getenv('ANDROID_KEY_ALIAS')
-def ksKeyPassword = System.getenv('ANDROID_KEY_PASSWORD')
-def hasReleaseSigning = ksPath && ksPassword && ksAlias && ksKeyPassword && file(ksPath).exists()
+// Release signing credentials loaded from environment variables (CI secrets)
+// or an optional gitignored local android/keystore.properties file.
+// NEVER commit keystore files, passwords, or signing secrets to the repository.
+def keystoreProps = new Properties()
+def keystorePropsFile = rootProject.file('keystore.properties')
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+
+def readSigningValue = { String envKey, String propKey ->
+    def envVal = System.getenv(envKey)
+    if (envVal != null && envVal.trim()) {
+        return envVal.trim()
+    }
+    def propVal = keystoreProps.getProperty(propKey)
+    if (propVal != null && propVal.trim()) {
+        return propVal.trim()
+    }
+    return null
+}
+
+def ksPath = readSigningValue('ANDROID_KEYSTORE_PATH', 'storeFile')
+def ksPassword = readSigningValue('ANDROID_KEYSTORE_PASSWORD', 'storePassword')
+def ksAlias = readSigningValue('ANDROID_KEY_ALIAS', 'keyAlias')
+def ksKeyPassword = readSigningValue('ANDROID_KEY_PASSWORD', 'keyPassword')
+
+def ksFile = null
+if (ksPath) {
+    def candidate = new File(ksPath)
+    ksFile = candidate.isAbsolute() ? candidate : rootProject.file(ksPath)
+}
+
+def missingSigningVars = []
+if (!ksPath) missingSigningVars << 'ANDROID_KEYSTORE_PATH'
+if (!ksPassword) missingSigningVars << 'ANDROID_KEYSTORE_PASSWORD'
+if (!ksAlias) missingSigningVars << 'ANDROID_KEY_ALIAS'
+if (!ksKeyPassword) missingSigningVars << 'ANDROID_KEY_PASSWORD'
+
+def hasReleaseSigning = missingSigningVars.isEmpty() && ksFile != null && ksFile.exists() && ksFile.length() > 0
+
+def requestedTasks = gradle.startParameter.taskNames.collect { it.toLowerCase(Locale.ROOT) }
+def isReleaseBuildRequested = requestedTasks.any { it.contains('release') }
+def forceRequireSigning = project.hasProperty('requireReleaseSigning') &&
+        project.property('requireReleaseSigning').toString().toBoolean()
+
+if ((isReleaseBuildRequested || forceRequireSigning) && !hasReleaseSigning) {
+    def reasons = []
+    if (!missingSigningVars.isEmpty()) {
+        reasons << "Missing signing credential(s): ${missingSigningVars.join(', ')}"
+    }
+    if (ksPath && (ksFile == null || !ksFile.exists() || ksFile.length() == 0)) {
+        reasons << "Keystore file not found or empty at resolved path: ${ksFile}"
+    }
+    throw new GradleException(
+        "BetterChat Android release signing is NOT configured (refusing to build an unsigned APK that fails with INSTALL_PARSE_FAILED_NO_CERTIFICATES).\n" +
+        reasons.collect { "  - ${it}" }.join("\n") + "\n" +
+        "Configure GitHub Actions Secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) " +
+        "or create a local gitignored android/keystore.properties file. See ANDROID_BUILD.md."
+    )
+}
 
 android {
     namespace bcPackageId
@@ -35,10 +91,13 @@ android {
     signingConfigs {
         if (hasReleaseSigning) {
             release {
-                storeFile file(ksPath)
+                storeFile ksFile
                 storePassword ksPassword
                 keyAlias ksAlias
                 keyPassword ksKeyPassword
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
             }
         }
     }

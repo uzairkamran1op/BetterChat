@@ -29,18 +29,50 @@ Both apps share the **exact same Firebase project** (`ai-studio-applet-webapp-4c
    - `BetterChat-Android-1.0.0-debug.apk`
    - `BetterChat-Android-1.0.0-release.apk`
 
-### Optional GitHub Secrets for Android
+### Required GitHub Secrets for Signed Release APKs
 
-| Secret | Purpose |
+Release builds **fail closed** if any signing secret is missing — unsigned release APKs are never uploaded or published (preventing `INSTALL_PARSE_FAILED_NO_CERTIFICATES`).
+
+| Secret Name | Purpose |
 | --- | --- |
-| `ANDROID_KEYSTORE_BASE64` | Base64-encoded `.jks` release keystore for signing the Release APK |
-| `ANDROID_KEYSTORE_PASSWORD` | Keystore password |
-| `ANDROID_KEY_ALIAS` | Key alias inside keystore |
-| `ANDROID_KEY_PASSWORD` | Key password |
+| `ANDROID_KEYSTORE_BASE64` | Base64-encoded `.jks` / PKCS12 release keystore (no line breaks) |
+| `ANDROID_KEYSTORE_PASSWORD` | Password protecting the release keystore |
+| `ANDROID_KEY_ALIAS` | Key alias inside the keystore (default from helper script: `betterchat-release`) |
+| `ANDROID_KEY_PASSWORD` | Password protecting the key alias (same as keystore password for PKCS12) |
+
+### Optional GitHub Secrets & Variables
+
+| Secret / Variable | Purpose |
+| --- | --- |
 | `GOOGLE_SERVICES_JSON` | Optional Firebase Android config for native FCM push notifications |
 | `ANDROID_API_BASE_URL` (Variable) | Optional override for BetterChat Express API URL (uploads / ICE servers) |
 
-> Without keystore secrets, the Release APK builds cleanly as unsigned (use the Debug APK for direct phone testing).
+### Generating Your Release Keystore Securely
+
+Run the helper script **locally** (never commit the generated file or passwords):
+
+```bash
+# Linux / macOS
+chmod +x android/scripts/generate-release-keystore.sh
+./android/scripts/generate-release-keystore.sh "$HOME/.android/betterchat-release.jks" betterchat-release
+base64 -w0 "$HOME/.android/betterchat-release.jks"   # Linux (copy to ANDROID_KEYSTORE_BASE64)
+# macOS: base64 -i "$HOME/.android/betterchat-release.jks" | tr -d '\n'
+```
+
+```powershell
+# Windows (PowerShell)
+./android/scripts/generate-release-keystore.ps1
+# Copies ANDROID_KEYSTORE_BASE64 directly to clipboard without printing:
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("$HOME\.android\betterchat-release.jks")) | Set-Clipboard
+```
+
+Back up the keystore file and passwords securely offline. Losing them prevents Android from installing future updates over an existing install.
+
+### Signature Verification (`apksigner verify`)
+
+Both CI and local build scripts automatically run `apksigner verify --verbose --print-certs` on the generated Release APK (requiring APK Signature Scheme v2 verification for Android 11+ / `targetSdk 35`) and `apksigner verify --verbose` on the Debug APK before uploading artifacts or publishing a GitHub Release.
+
+> **Troubleshooting installation errors:** If your phone previously had an unsigned or debug-signed BetterChat APK installed, uninstall it before installing the newly signed release APK to avoid signature mismatch errors.
 
 ---
 

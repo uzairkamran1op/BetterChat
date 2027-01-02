@@ -122,7 +122,7 @@ jobs:
           npx cap copy android
           npx cap sync android
 
-      - name: Configure optional Android release keystore
+      - name: Configure and validate Android release keystore (required)
         id: signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -130,41 +130,120 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/betterchat-release.jks"
-            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/betterchat-release.jks" >> "$GITHUB_ENV"
-            echo "signed=true" >> "$GITHUB_OUTPUT"
-            echo "Release keystore configured from GitHub Secrets."
-          else
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "No release keystore secrets set; release APK will be built unsigned."
+          MISSING=()
+          [ -z "$ANDROID_KEYSTORE_BASE64" ] && MISSING+=("ANDROID_KEYSTORE_BASE64")
+          [ -z "$ANDROID_KEYSTORE_PASSWORD" ] && MISSING+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -z "$ANDROID_KEY_ALIAS" ] && MISSING+=("ANDROID_KEY_ALIAS")
+          [ -z "$ANDROID_KEY_PASSWORD" ] && MISSING+=("ANDROID_KEY_PASSWORD")
+
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::Missing required GitHub Actions secret(s) for Android release signing: ${MISSING[*]}"
+            echo "Add all four secrets under GitHub Repository -> Settings -> Secrets and variables -> Actions:"
+            echo "  - ANDROID_KEYSTORE_BASE64"
+            echo "  - ANDROID_KEYSTORE_PASSWORD"
+            echo "  - ANDROID_KEY_ALIAS"
+            echo "  - ANDROID_KEY_PASSWORD"
+            echo "Refusing to build or publish an unsigned release APK (prevents INSTALL_PARSE_FAILED_NO_CERTIFICATES)."
+            exit 1
           fi
 
-      - name: Build Debug & Release APKs with Gradle
-        working-directory: android
-        run: gradle assembleDebug assembleRelease --no-daemon --stacktrace
+          KEYSTORE_PATH="$RUNNER_TEMP/betterchat-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
 
-      - name: Verify generated Android APKs
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "::error::Decoded keystore file is empty. Verify ANDROID_KEYSTORE_BASE64 contains valid base64 data."
+            exit 1
+          fi
+
+          # Confirm the keystore opens with the supplied password and contains the configured alias
+          if ! keytool -list -keystore "$KEYSTORE_PATH" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" >/dev/null; then
+            echo "::error::Failed to open release keystore or locate alias '${ANDROID_KEY_ALIAS}'. Check ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS."
+            exit 1
+          fi
+
+          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+          echo "Release keystore decoded and validated (alias found)."
+
+      - name: Build Debug & Signed Release APKs with Gradle
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle assembleDebug assembleRelease -PrequireReleaseSigning=true --no-daemon --stacktrace
+
+      - name: Verify APK files and cryptographic signatures (apksigner)
+        id: verify_apks
         run: |
+          set -euo pipefail
           VER="${{ steps.android_meta.outputs.version_name }}"
           DEBUG_APK="android/app/build/outputs/apk/debug/BetterChat-Android-${VER}-debug.apk"
           RELEASE_APK="android/app/build/outputs/apk/release/BetterChat-Android-${VER}-release.apk"
+
           if [ ! -s "$DEBUG_APK" ]; then
             ls -la android/app/build/outputs/apk/debug/ || true
-            echo "ERROR: Missing Debug APK at $DEBUG_APK"
+            echo "::error::Missing Debug APK at $DEBUG_APK"
             exit 1
           fi
           if [ ! -s "$RELEASE_APK" ]; then
             ls -la android/app/build/outputs/apk/release/ || true
-            echo "ERROR: Missing Release APK at $RELEASE_APK"
+            echo "::error::Missing Release APK at $RELEASE_APK"
             exit 1
           fi
+
+          # Locate apksigner inside installed Android SDK build-tools
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER=""
+          if [ -n "$SDK_ROOT" ] && [ -x "$SDK_ROOT/build-tools/35.0.0/apksigner" ]; then
+            APKSIGNER="$SDK_ROOT/build-tools/35.0.0/apksigner"
+          elif [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT/build-tools" ]; then
+            LATEST_BT="$(ls -1 "$SDK_ROOT/build-tools" | sort -V | tail -n1)"
+            if [ -n "$LATEST_BT" ] && [ -x "$SDK_ROOT/build-tools/$LATEST_BT/apksigner" ]; then
+              APKSIGNER="$SDK_ROOT/build-tools/$LATEST_BT/apksigner"
+            fi
+          elif command -v apksigner >/dev/null 2>&1; then
+            APKSIGNER="$(command -v apksigner)"
+          fi
+
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in Android SDK build-tools. Cannot verify APK signature."
+            exit 1
+          fi
+
+          echo "==> Verifying Release APK signature with $APKSIGNER"
+          RELEASE_VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs "$RELEASE_APK" 2>&1)"
+          echo "$RELEASE_VERIFY_OUT"
+
+          # Ensure at least v2 signing (required for Android 11+ targetSdk 35) is verified
+          if ! echo "$RELEASE_VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"; then
+            echo "::error::Release APK failed APK Signature Scheme v2 verification!"
+            exit 1
+          fi
+
+          echo "==> Verifying Debug APK signature with $APKSIGNER"
+          "$APKSIGNER" verify --verbose "$DEBUG_APK"
+
+          DEBUG_SHA256="$(sha256sum "$DEBUG_APK" | awk '{print $1}')"
+          RELEASE_SHA256="$(sha256sum "$RELEASE_APK" | awk '{print $1}')"
+          RELEASE_CERT_SHA256="$(echo "$RELEASE_VERIFY_OUT" | grep -m1 'Signer #1 certificate SHA-256 digest:' | awk '{print $NF}' || true)"
+
           ls -lh "$DEBUG_APK" "$RELEASE_APK"
-          echo "## BetterChat Android APKs (v${VER})" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Package ID: \`${{ steps.android_meta.outputs.package_id }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Signed release APK: \`${{ steps.signing.outputs.signed }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Debug APK: \`BetterChat-Android-${VER}-debug.apk\` ($(stat -c%s "$DEBUG_APK") bytes)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Release APK: \`BetterChat-Android-${VER}-release.apk\` ($(stat -c%s "$RELEASE_APK") bytes)" >> "$GITHUB_STEP_SUMMARY"
+          echo "signature_verified=true" >> "$GITHUB_OUTPUT"
+          echo "release_sha256=$RELEASE_SHA256" >> "$GITHUB_OUTPUT"
+          echo "release_cert_sha256=$RELEASE_CERT_SHA256" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## BetterChat Android APKs (v${VER})"
+            echo "- Package ID: \`${{ steps.android_meta.outputs.package_id }}\`"
+            echo "- Signed release APK: \`true\` (apksigner verified: \`true\`)"
+            if [ -n "$RELEASE_CERT_SHA256" ]; then
+              echo "- Release certificate SHA-256: \`${RELEASE_CERT_SHA256}\`"
+            fi
+            echo "- Release APK: \`BetterChat-Android-${VER}-release.apk\` ($(stat -c%s "$RELEASE_APK") bytes, SHA-256: \`${RELEASE_SHA256}\`)"
+            echo "- Debug APK: \`BetterChat-Android-${VER}-debug.apk\` ($(stat -c%s "$DEBUG_APK") bytes, SHA-256: \`${DEBUG_SHA256}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
@@ -174,7 +253,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload Release APK artifact
+      - name: Upload Signed Release APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: BetterChat-Android-${{ steps.android_meta.outputs.version_name }}-release
@@ -198,7 +277,9 @@ jobs:
           Separate Android release for **${{ steps.android_meta.outputs.package_id }}**.
           This release does **not** overwrite or trigger updates for the Windows desktop app.
 
-          - **Release APK:** \`BetterChat-Android-${VER}-release.apk\` (signed: \`${{ steps.signing.outputs.signed }}\`)
+          - **Release APK:** \`BetterChat-Android-${VER}-release.apk\` (signed & \`apksigner verify\` passed)
+          - **Release APK SHA-256:** \`${{ steps.verify_apks.outputs.release_sha256 }}\`
+          - **Signer Cert SHA-256:** \`${{ steps.verify_apks.outputs.release_cert_sha256 }}\`
           - **Debug APK:** \`BetterChat-Android-${VER}-debug.apk\` (installable for testing)
           - **Backend:** Shared BetterChat Firebase project
           EOF
@@ -216,4 +297,13 @@ jobs:
 
       - name: Cleanup temporary keystore
         if: always()
-        run: rm -f "$RUNNER_TEMP/betterchat-release.jks"
+        run: |
+          KEYSTORE_PATH="$RUNNER_TEMP/betterchat-release.jks"
+          if [ -f "$KEYSTORE_PATH" ]; then
+            if command -v shred >/dev/null 2>&1; then
+              shred -u "$KEYSTORE_PATH"
+            else
+              rm -f "$KEYSTORE_PATH"
+            fi
+            echo "Removed temporary keystore."
+          fi
