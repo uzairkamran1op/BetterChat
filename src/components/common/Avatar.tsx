@@ -1,5 +1,10 @@
-import { useEffect, useState } from 'react';
-import { isAltareMediaPointer, resolveMediaUrl } from '../../lib/storageApi';
+import { useEffect, useRef, useState } from 'react';
+import {
+  ALTARE_MEDIA_PREFIX,
+  invalidatePresignCache,
+  isAltareMediaPointer,
+  resolveMediaUrl,
+} from '../../lib/storageApi';
 import { isSafeHttpUrl } from '../../lib/validation';
 
 interface AvatarProps {
@@ -35,15 +40,17 @@ function getInitials(name: string): string {
 
 export function Avatar({ name, src, size = 'md', presence, className = '' }: AvatarProps) {
   const [failed, setFailed] = useState(false);
+  const retriedKeyRef = useRef<string | null>(null);
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(() =>
-    src && !isAltareMediaPointer(src) && isSafeHttpUrl(src) ? src : null,
+    src && !isAltareMediaPointer(src) && !src.startsWith('blob:') && isSafeHttpUrl(src) ? src : null,
   );
 
   useEffect(() => {
     let active = true;
     setFailed(false);
+    retriedKeyRef.current = null;
 
-    if (!src) {
+    if (!src || src.startsWith('blob:')) {
       setResolvedSrc(null);
       return;
     }
@@ -63,6 +70,25 @@ export function Avatar({ name, src, size = 'md', presence, className = '' }: Ava
     };
   }, [src]);
 
+  const handleError = () => {
+    if (src && isAltareMediaPointer(src)) {
+      const storageKey = src.slice(ALTARE_MEDIA_PREFIX.length);
+      if (retriedKeyRef.current !== storageKey) {
+        retriedKeyRef.current = storageKey;
+        invalidatePresignCache(storageKey);
+        void resolveMediaUrl(src, { forceRefresh: true }).then((url) => {
+          if (url && isSafeHttpUrl(url)) {
+            setResolvedSrc(url);
+          } else {
+            setFailed(true);
+          }
+        });
+        return;
+      }
+    }
+    setFailed(true);
+  };
+
   const validSrc = resolvedSrc && !failed ? resolvedSrc : null;
 
   return (
@@ -72,7 +98,7 @@ export function Avatar({ name, src, size = 'md', presence, className = '' }: Ava
           src={validSrc}
           alt={`${name} avatar`}
           referrerPolicy="no-referrer"
-          onError={() => setFailed(true)}
+          onError={handleError}
           className="w-full h-full object-cover rounded-full border border-[var(--bc-border)] bg-[var(--bc-surface-muted)]"
         />
       ) : (

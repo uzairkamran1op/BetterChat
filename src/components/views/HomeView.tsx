@@ -17,8 +17,10 @@ import {
   type UserProfile,
 } from '../../types';
 import { Avatar } from '../common/Avatar';
+import { BannerImage } from '../common/BannerImage';
 import { BetterChatLogo } from '../common/BetterChatLogo';
 import { formatRelativeDate } from '../../lib/validation';
+import { type EffectivePresenceState } from '../../lib/presenceService';
 
 interface HomeViewProps {
   profile: UserProfile;
@@ -29,6 +31,7 @@ interface HomeViewProps {
   groups: Group[];
   servers: Server[];
   profilesMap: Record<string, UserProfile>;
+  presenceMap?: Record<string, EffectivePresenceState>;
   keyFingerprint?: string;
   onNavigate: (section: NavSection, payload?: { conversationId?: string; groupId?: string; serverId?: string }) => void;
 }
@@ -42,6 +45,7 @@ export function HomeView({
   groups,
   servers,
   profilesMap,
+  presenceMap,
   keyFingerprint,
   onNavigate,
 }: HomeViewProps) {
@@ -50,20 +54,22 @@ export function HomeView({
       <div className="max-w-5xl mx-auto p-6 sm:p-8 space-y-8">
         {/* Welcome banner */}
         <section className="relative rounded-2xl border border-[var(--bc-border)] overflow-hidden bg-[var(--bc-surface)]">
-          <img
-            src={profile.bannerUrl || DEFAULT_BANNER_IMAGE}
-            alt="Workspace header banner"
-            referrerPolicy="no-referrer"
-            className="w-full h-36 sm:h-44 object-cover opacity-80"
-          />
-          <div className="absolute inset-0 bg-gradient-to-t from-[var(--bc-surface)] via-[var(--bc-surface)]/55 to-transparent" />
+          <div className="w-full h-36 sm:h-44">
+            <BannerImage
+              src={profile.bannerUrl}
+              fallbackSrc={DEFAULT_BANNER_IMAGE}
+              alt="Workspace header banner"
+              className="w-full h-full object-cover opacity-80"
+            />
+          </div>
+          <div className="absolute inset-0 bg-gradient-to-t from-[var(--bc-surface)] via-[var(--bc-surface)]/55 to-transparent pointer-events-none" />
           <div className="relative -mt-12 px-6 pb-6 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
             <div className="flex items-end gap-4 min-w-0">
               <Avatar
                 name={profile.fullName}
                 src={profile.avatarUrl}
                 size="xl"
-                presence={profile.statusVisibility || 'online'}
+                presence={presenceMap?.[profile.uid] || profile.statusVisibility || 'online'}
                 className="ring-4 ring-[var(--bc-surface)] rounded-full"
               />
               <div className="min-w-0 pb-1">
@@ -148,7 +154,12 @@ export function HomeView({
                       onClick={() => onNavigate('messages', { conversationId: c.id })}
                       className="w-full flex items-center gap-3 p-4 hover:bg-[var(--bc-surface-muted)]/60 transition-colors text-left cursor-pointer"
                     >
-                      <Avatar name={other?.fullName || 'User'} src={other?.avatarUrl} size="md" />
+                      <Avatar
+                        name={other?.fullName || 'User'}
+                        src={other?.avatarUrl}
+                        size="md"
+                        presence={presenceMap?.[otherUid] || 'offline'}
+                      />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-sm font-medium truncate">

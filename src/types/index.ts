@@ -9,7 +9,8 @@ export type NavSection =
   | 'calls'
   | 'notifications'
   | 'profile'
-  | 'settings';
+  | 'settings'
+  | 'admin';
 
 export type ThemeMode = 'dark' | 'light';
 export type AccentOption = 'mono' | 'slate' | 'emerald' | 'cobalt' | 'amber';
@@ -59,6 +60,7 @@ export interface UserSettings {
   readReceipts: boolean;
   showOnlineStatus: boolean;
   showLastSeen: boolean;
+  enhancedVoiceQuality?: boolean;
   updatedAt?: Timestamp | null;
 }
 
@@ -76,6 +78,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   readReceipts: true,
   showOnlineStatus: true,
   showLastSeen: true,
+  enhancedVoiceQuality: false,
 };
 
 export interface DeviceRecord {
@@ -125,11 +128,14 @@ export interface MessageAttachment {
   url?: string;
   provider?: 'altare-s3' | 'firebase-storage';
   storageKey?: string;
-  category?: 'image' | 'video' | 'document';
+  category?: 'image' | 'video' | 'audio' | 'document';
   storagePath?: string;
   encrypted?: boolean;
   iv?: string;
+  durationSec?: number;
   keyEnvelope?: MessageAttachmentKeyEnvelope | string;
+  /** Per-recipient ECDH-wrapped key envelopes for E2EE group attachments (e.g., voice messages) */
+  keyEnvelopes?: Record<string, MessageAttachmentKeyEnvelope>;
 }
 
 export interface Conversation {
@@ -270,6 +276,8 @@ export interface PresenceRecord {
   uid: string;
   state: 'online' | 'idle' | 'dnd' | 'offline';
   customStatus?: string;
+  lastHeartbeatMs?: number;
+  sessions?: Record<string, { state: 'online' | 'idle' | 'dnd'; lastHeartbeatMs: number; platform?: string }>;
   updatedAt: Timestamp | null;
 }
 
@@ -277,7 +285,7 @@ export const BETTERCHAT_BRAND = {
   name: 'BetterChat',
   tagline: 'Made by Uzair',
   creatorCredit: 'The OG Developer: Uzair',
-  version: '1.0.1',
+  version: '2.0.0',
 } as const;
 
 export const DEFAULT_BANNER_IMAGE = './src/assets/images/profile_banner_obsidian_1798798586813.jpg';

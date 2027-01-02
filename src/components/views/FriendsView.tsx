@@ -24,6 +24,7 @@ import {
   getTestFriendUid,
   removeTestFriend,
 } from '../../lib/testFriend';
+import { type EffectivePresenceState } from '../../lib/presenceService';
 import type { FriendRequest, Friendship, UserProfile } from '../../types';
 import { Avatar } from '../common/Avatar';
 
@@ -34,6 +35,7 @@ interface FriendsViewProps {
   outgoingRequests: FriendRequest[];
   blockedUserIds: string[];
   profilesMap: Record<string, UserProfile>;
+  presenceMap?: Record<string, EffectivePresenceState>;
   onOpenConversation: (conversationId: string) => void;
   onStartCall: (peerUid: string, mode: 'audio' | 'video') => void;
   onUpdateBlocked: (nextBlocked: string[]) => Promise<void>;
@@ -47,6 +49,7 @@ export function FriendsView({
   outgoingRequests,
   blockedUserIds,
   profilesMap,
+  presenceMap,
   onOpenConversation,
   onStartCall,
   onUpdateBlocked,
@@ -354,11 +357,16 @@ export function FriendsView({
                 return (
                   <div key={uid} className="p-4 flex items-center justify-between gap-4">
                     <div className="flex items-center gap-3 min-w-0">
-                      <Avatar name={p?.fullName || 'User'} src={p?.avatarUrl} size="md" presence={p?.statusVisibility || 'online'} />
+                      <Avatar
+                        name={p?.fullName || 'User'}
+                        src={p?.avatarUrl}
+                        size="md"
+                        presence={presenceMap?.[uid] || 'offline'}
+                      />
                       <div className="min-w-0">
                         <p className="text-sm font-medium truncate">{p?.fullName || 'BetterChat User'}</p>
                         <p className="text-xs font-mono text-[var(--bc-text-muted)] truncate">
-                          @{p?.username || uid.slice(0, 8)}
+                          @{p?.username || uid.slice(0, 8)} · {presenceMap?.[uid] || 'offline'}
                         </p>
                       </div>
                     </div>

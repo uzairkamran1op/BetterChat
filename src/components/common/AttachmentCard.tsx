@@ -22,6 +22,7 @@ import {
   type AttachmentCategory,
 } from '../../lib/validation';
 import type { MessageAttachment } from '../../types';
+import { VoiceMessagePlayer } from './VoiceMessagePlayer';
 
 interface AttachmentCardProps {
   attachment: MessageAttachment;
@@ -176,6 +177,24 @@ export function AttachmentCard({
   }, [attachment, senderId, currentUid, deviceKeys, senderSigningKey, revokeCurrentObjectUrl, runFetchOrDecrypt]);
 
   const mediaSrc = attachment.encrypted ? objectUrl : objectUrl || presignedUrl;
+
+  if (resolvedCategory === 'audio') {
+    return (
+      <div className="mt-2 max-w-xs sm:max-w-sm">
+        <VoiceMessagePlayer
+          src={mediaSrc}
+          durationHintSec={attachment.durationSec}
+          encrypted={Boolean(attachment.encrypted)}
+          locked={locked}
+          loading={decrypting}
+          error={decryptErr}
+          fileName={resolvedName}
+          onRequestLoad={() => runFetchOrDecrypt(false)}
+          onRetry={() => void runFetchOrDecrypt(false)}
+        />
+      </div>
+    );
+  }
 
   const CategoryIcon =
     resolvedCategory === 'image'

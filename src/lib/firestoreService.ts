@@ -419,8 +419,11 @@ export interface UploadAttachmentParams {
   targetId: string;
   file: File;
   encrypt: boolean;
+  durationSec?: number;
   senderKeys?: StoredDeviceKeyBundle | null;
   recipientPublicIdentityKey?: string;
+  /** Map of memberUid -> publicIdentityKeyB64 for E2EE group attachments */
+  groupRecipientKeys?: Record<string, string>;
   onProgress?: (progress: UploadProgressState) => void;
   onTaskCreated?: (cancel: () => void) => void;
 }
@@ -429,6 +432,7 @@ export async function uploadProfileMedia(
   uid: string,
   file: File,
   kind: 'avatar' | 'banner',
+  onProgress?: (percent: number) => void,
 ): Promise<string> {
   const validationErr = validateUploadFile(file, { scope: 'profile', imagesOnly: true });
   if (validationErr) throw new Error(validationErr);
@@ -444,9 +448,20 @@ export async function uploadProfileMedia(
     contentType: mime,
     encrypted: false,
     fileExt: ext,
+    onProgress: (bytesTransferred, totalBytes) => {
+      if (totalBytes > 0) {
+        onProgress?.(Math.min(99, Math.round((bytesTransferred / totalBytes) * 100)));
+      }
+    },
   });
 
-  // Store private key pointer so Avatar/ProfileView resolve short-lived presigned URLs
+  if (!res?.storageKey) {
+    throw new Error(`Uploaded ${kind} did not return a valid storage key.`);
+  }
+
+  onProgress?.(100);
+
+  // Store private key pointer so Avatar/BannerImage resolve short-lived presigned URLs
   return `${ALTARE_MEDIA_PREFIX}${res.storageKey}`;
 }
 
@@ -456,8 +471,10 @@ export async function uploadAttachment(params: UploadAttachmentParams): Promise<
     targetId,
     file,
     encrypt,
+    durationSec,
     senderKeys,
     recipientPublicIdentityKey,
+    groupRecipientKeys,
     onProgress,
     onTaskCreated,
   } = params;
@@ -534,9 +551,9 @@ export async function uploadAttachment(params: UploadAttachmentParams): Promise<
       percent: 100,
     });
 
-    return {
+    const result: MessageAttachment = {
       // Keep original filename & MIME sealed inside E2EE keyEnvelope
-      name: `Encrypted ${category}`,
+      name: category === 'audio' ? 'Encrypted voice message' : `Encrypted ${category}`,
       mimeType: 'application/octet-stream',
       size: file.size,
       category,
@@ -545,6 +562,88 @@ export async function uploadAttachment(params: UploadAttachmentParams): Promise<
       encrypted: true,
       keyEnvelope: wrappedEnvelope,
     };
+    if (typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0) {
+      result.durationSec = Math.round(durationSec);
+    }
+    return result;
+  }
+
+  // Group E2EE attachment (e.g., encrypted voice messages): wrap AES key per member
+  if (scope === 'group' && encrypt) {
+    if (!senderKeys || !groupRecipientKeys || Object.keys(groupRecipientKeys).length === 0) {
+      throw new Error(
+        'Cannot encrypt group voice message: member device keys are missing.',
+      );
+    }
+
+    onProgress?.({
+      phase: 'encrypting',
+      bytesTransferred: 0,
+      totalBytes: file.size,
+      percent: 0,
+    });
+
+    const buf = await file.arrayBuffer();
+    const { encryptedBlob, ivB64, keyB64 } = await encryptAttachmentBytes(buf);
+    const keyEnvelopes: Record<string, MessageAttachmentKeyEnvelope> = {};
+    const payload = {
+      v: 1 as const,
+      keyB64,
+      ivB64,
+      name: file.name,
+      mimeType: resolvedMime,
+      size: file.size,
+      category,
+    };
+
+    const entries = Object.entries(groupRecipientKeys).filter(([, pub]) => Boolean(pub));
+    if (!entries.some(([uid]) => uid === user.uid)) {
+      entries.push([user.uid, senderKeys.publicIdentityKeyB64]);
+    }
+    for (const [memberUid, pubKeyB64] of entries) {
+      keyEnvelopes[memberUid] = await wrapAttachmentKeyEnvelope(payload, senderKeys, pubKeyB64);
+    }
+
+    const res = await uploadToAltareViaBackend({
+      scope: 'group',
+      targetId,
+      blob: encryptedBlob,
+      contentType: 'application/octet-stream',
+      encrypted: true,
+      fileExt: '.enc',
+      onProgress: (bytesTransferred, totalBytes) => {
+        const percent = totalBytes > 0 ? Math.min(99, Math.round((bytesTransferred / totalBytes) * 100)) : 0;
+        onProgress?.({
+          phase: 'uploading',
+          bytesTransferred,
+          totalBytes,
+          percent,
+        });
+      },
+      onTaskCreated,
+    });
+
+    onProgress?.({
+      phase: 'finalizing',
+      bytesTransferred: encryptedBlob.size,
+      totalBytes: encryptedBlob.size,
+      percent: 100,
+    });
+
+    const result: MessageAttachment = {
+      name: category === 'audio' ? 'Encrypted voice message' : `Encrypted ${category}`,
+      mimeType: 'application/octet-stream',
+      size: file.size,
+      category,
+      provider: 'altare-s3',
+      storageKey: res.storageKey,
+      encrypted: true,
+      keyEnvelopes,
+    };
+    if (typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0) {
+      result.durationSec = Math.round(durationSec);
+    }
+    return result;
   }
 
   const res = await uploadToAltareViaBackend({
@@ -573,7 +672,7 @@ export async function uploadAttachment(params: UploadAttachmentParams): Promise<
     percent: 100,
   });
 
-  return {
+  const result: MessageAttachment = {
     name: file.name,
     mimeType: resolvedMime,
     size: file.size,
@@ -582,6 +681,10 @@ export async function uploadAttachment(params: UploadAttachmentParams): Promise<
     storageKey: res.storageKey,
     encrypted: false,
   };
+  if (typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0) {
+    result.durationSec = Math.round(durationSec);
+  }
+  return result;
 }
 
 export async function resolveAttachmentPresignedUrl(attachment: MessageAttachment): Promise<string | null> {
@@ -636,10 +739,18 @@ export async function unwrapAttachmentMetadata(
     };
   }
 
-  // Modern ECDH-wrapped keyEnvelope object
-  if (attachment.keyEnvelope && typeof attachment.keyEnvelope === 'object' && myBundle) {
+  // Modern ECDH-wrapped keyEnvelope object (DM) or per-member keyEnvelopes map (Group E2EE)
+  const resolvedEnvelope =
+    attachment.keyEnvelope && typeof attachment.keyEnvelope === 'object'
+      ? (attachment.keyEnvelope as MessageAttachmentKeyEnvelope)
+      : attachment.keyEnvelopes && typeof attachment.keyEnvelopes === 'object'
+        ? attachment.keyEnvelopes[currentUid] ||
+          (senderId === currentUid ? attachment.keyEnvelopes[senderId] : undefined)
+        : undefined;
+
+  if (resolvedEnvelope && myBundle) {
     const unwrapped = await unwrapAttachmentKeyEnvelope(
-      attachment.keyEnvelope as MessageAttachmentKeyEnvelope,
+      resolvedEnvelope,
       senderId,
       currentUid,
       myBundle,

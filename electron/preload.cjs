@@ -4,6 +4,13 @@ contextBridge.exposeInMainWorld('betterchatDesktop', {
   minimize: () => ipcRenderer.send('bc:minimize'),
   maximize: () => ipcRenderer.send('bc:maximize'),
   close: () => ipcRenderer.send('bc:close'),
+  onBeforeQuit: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = () => callback();
+    ipcRenderer.on('bc:app-before-quit', handler);
+    return () => ipcRenderer.removeListener('bc:app-before-quit', handler);
+  },
+  signalCleanupDone: () => ipcRenderer.send('bc:app-cleanup-done'),
   updater: {
     getState: () => ipcRenderer.invoke('bc:updater:get-state'),
     checkForUpdates: () => ipcRenderer.invoke('bc:updater:check'),

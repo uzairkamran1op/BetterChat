@@ -21,15 +21,33 @@ import {
   type User,
 } from 'firebase/auth';
 import {
+  collection,
   doc,
   getDoc,
+  limit,
   onSnapshot,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
   deleteDoc,
 } from 'firebase/firestore';
+import { selectPendingAnnouncementsForUser } from '../lib/announcementDelivery';
+import {
+  DEFAULT_APP_GLOBAL_CONFIG,
+  isBootstrapOwnerEmail,
+  isCallsCurrentlyRestricted,
+  isMessagingCurrentlyRestricted,
+  isModerationBlockingAccess,
+  normalizeEmail,
+  type AdminAnnouncement,
+  type AdminRole,
+  type AnnouncementReceipt,
+  type AppGlobalConfig,
+  type UserModeration,
+} from '../types/admin';
 import {
   clearE2eeSessionCaches,
   getOrCreateDeviceKeys,
@@ -44,6 +62,7 @@ import {
   OperationType,
 } from '../lib/firebase';
 import { uploadProfileMedia } from '../lib/firestoreService';
+import { startPresenceSession, type PresenceController } from '../lib/presenceService';
 import {
   DEFAULT_USER_SETTINGS,
   type PrivateAccount,
@@ -69,6 +88,15 @@ interface AuthContextValue {
   needsOnboarding: boolean;
   showWelcome: boolean;
   profileLoading: boolean;
+  isAdmin: boolean;
+  adminRole: AdminRole | null;
+  appConfig: AppGlobalConfig;
+  userModeration: UserModeration | null;
+  isBlockedByModeration: boolean;
+  messagingRestricted: boolean;
+  callsRestricted: boolean;
+  pendingAnnouncements: AdminAnnouncement[];
+  dismissAnnouncement: (announcementId: string) => Promise<void>;
   dismissWelcome: () => Promise<void>;
   signInWithGoogle: () => Promise<void>;
   loginWithEmail: (email: string, password: string) => Promise<void>;
@@ -89,20 +117,122 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 const LOCAL_PREFS_KEY = 'betterchat_local_prefs';
+const USER_PREFS_KEY_PREFIX = 'betterchat_local_prefs_';
 
-function loadLocalPrefs(): UserSettings {
+function getUserPrefsKey(uid: string): string {
+  return `${USER_PREFS_KEY_PREFIX}${uid}`;
+}
+
+const VALID_THEMES = new Set(['dark', 'light']);
+const VALID_ACCENTS = new Set(['mono', 'slate', 'emerald', 'cobalt', 'amber']);
+const VALID_FONT_SIZES = new Set(['compact', 'default', 'large']);
+
+function sanitizeUserSettings(
+  raw?: Partial<UserSettings> | Record<string, unknown> | null,
+): Omit<UserSettings, 'updatedAt'> {
+  const input = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const asBool = (key: keyof UserSettings, fallback: boolean): boolean =>
+    typeof input[key] === 'boolean' ? (input[key] as boolean) : fallback;
+
+  return {
+    theme:
+      typeof input.theme === 'string' && VALID_THEMES.has(input.theme)
+        ? (input.theme as UserSettings['theme'])
+        : DEFAULT_USER_SETTINGS.theme,
+    accent:
+      typeof input.accent === 'string' && VALID_ACCENTS.has(input.accent)
+        ? (input.accent as UserSettings['accent'])
+        : DEFAULT_USER_SETTINGS.accent,
+    fontSize:
+      typeof input.fontSize === 'string' && VALID_FONT_SIZES.has(input.fontSize)
+        ? (input.fontSize as UserSettings['fontSize'])
+        : DEFAULT_USER_SETTINGS.fontSize,
+    startupAnimation: asBool('startupAnimation', DEFAULT_USER_SETTINGS.startupAnimation),
+    startupSound: asBool('startupSound', DEFAULT_USER_SETTINGS.startupSound),
+    reducedMotion: asBool('reducedMotion', DEFAULT_USER_SETTINGS.reducedMotion),
+    notificationSounds: asBool('notificationSounds', DEFAULT_USER_SETTINGS.notificationSounds),
+    messageNotifications: asBool('messageNotifications', DEFAULT_USER_SETTINGS.messageNotifications),
+    friendNotifications: asBool('friendNotifications', DEFAULT_USER_SETTINGS.friendNotifications),
+    callNotifications: asBool('callNotifications', DEFAULT_USER_SETTINGS.callNotifications),
+    readReceipts: asBool('readReceipts', DEFAULT_USER_SETTINGS.readReceipts),
+    showOnlineStatus: asBool('showOnlineStatus', DEFAULT_USER_SETTINGS.showOnlineStatus),
+    showLastSeen: asBool('showLastSeen', DEFAULT_USER_SETTINGS.showLastSeen),
+    enhancedVoiceQuality: input.enhancedVoiceQuality === true,
+  };
+}
+
+function loadGlobalVisualPrefs(): Partial<UserSettings> {
   try {
     const raw = localStorage.getItem(LOCAL_PREFS_KEY);
-    if (!raw) return DEFAULT_USER_SETTINGS;
-    return { ...DEFAULT_USER_SETTINGS, ...(JSON.parse(raw) as Partial<UserSettings>) };
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      ...(typeof parsed.theme === 'string' && VALID_THEMES.has(parsed.theme)
+        ? { theme: parsed.theme as UserSettings['theme'] }
+        : {}),
+      ...(typeof parsed.accent === 'string' && VALID_ACCENTS.has(parsed.accent)
+        ? { accent: parsed.accent as UserSettings['accent'] }
+        : {}),
+      ...(typeof parsed.fontSize === 'string' && VALID_FONT_SIZES.has(parsed.fontSize)
+        ? { fontSize: parsed.fontSize as UserSettings['fontSize'] }
+        : {}),
+      ...(typeof parsed.reducedMotion === 'boolean' ? { reducedMotion: parsed.reducedMotion } : {}),
+    };
   } catch {
-    return DEFAULT_USER_SETTINGS;
+    return {};
   }
 }
 
-function saveLocalPrefs(prefs: UserSettings): void {
+function loadLocalPrefs(uid?: string): UserSettings {
+  const visual = loadGlobalVisualPrefs();
+  if (!uid) {
+    return sanitizeUserSettings({
+      ...DEFAULT_USER_SETTINGS,
+      ...visual,
+      enhancedVoiceQuality: false,
+    });
+  }
   try {
-    localStorage.setItem(LOCAL_PREFS_KEY, JSON.stringify(prefs));
+    const raw = localStorage.getItem(getUserPrefsKey(uid));
+    if (!raw) {
+      return sanitizeUserSettings({
+        ...DEFAULT_USER_SETTINGS,
+        ...visual,
+        enhancedVoiceQuality: false,
+      });
+    }
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return sanitizeUserSettings({
+      ...DEFAULT_USER_SETTINGS,
+      ...visual,
+      ...parsed,
+      enhancedVoiceQuality: parsed.enhancedVoiceQuality === true,
+    });
+  } catch {
+    return sanitizeUserSettings({
+      ...DEFAULT_USER_SETTINGS,
+      ...visual,
+      enhancedVoiceQuality: false,
+    });
+  }
+}
+
+function saveLocalPrefs(prefs: UserSettings, uid?: string): void {
+  const sanitized = sanitizeUserSettings(prefs);
+  try {
+    // Only share visual appearance prefs pre-login; keep account-specific prefs isolated per UID.
+    localStorage.setItem(
+      LOCAL_PREFS_KEY,
+      JSON.stringify({
+        theme: sanitized.theme,
+        accent: sanitized.accent,
+        fontSize: sanitized.fontSize,
+        reducedMotion: sanitized.reducedMotion,
+      }),
+    );
+    if (uid) {
+      localStorage.setItem(getUserPrefsKey(uid), JSON.stringify(sanitized));
+    }
   } catch {
     // ignore storage errors
   }
@@ -124,7 +254,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [deviceKeys, setDeviceKeys] = useState<StoredDeviceKeyBundle | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
   const [showWelcome, setShowWelcome] = useState(false);
+  const [adminRole, setAdminRole] = useState<AdminRole | null>(null);
+  const [appConfig, setAppConfig] = useState<AppGlobalConfig>(DEFAULT_APP_GLOBAL_CONFIG);
+  const [userModeration, setUserModeration] = useState<UserModeration | null>(null);
+  const [everyoneAnnouncements, setEveryoneAnnouncements] = useState<AdminAnnouncement[]>([]);
+  const [targetedAnnouncements, setTargetedAnnouncements] = useState<AdminAnnouncement[]>([]);
+  const [receiptsMap, setReceiptsMap] = useState<Record<string, AnnouncementReceipt>>({});
+  const dismissedAnnIdsRef = useRef<Set<string>>(new Set());
+  const deliveredWrittenRef = useRef<Set<string>>(new Set());
   const dismissedWelcomeUidsRef = useRef<Set<string>>(new Set());
+  const presenceControllerRef = useRef<PresenceController | null>(null);
+  const loadedPrefsUidRef = useRef<string | null>(null);
+  const settingsRef = useRef<UserSettings>(settings);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
 
   // Sync theme, accent, font size, reduced motion directly to <html>
   useEffect(() => {
@@ -142,7 +287,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } else {
       root.classList.remove('reduced-motion');
     }
-    saveLocalPrefs(settings);
+    // Only persist per-UID settings once that UID's preferences have been loaded
+    saveLocalPrefs(settings, loadedPrefsUidRef.current || undefined);
   }, [settings]);
 
   // Listen to Firebase Auth state
@@ -151,10 +297,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(firebaseUser);
       setAuthReady(true);
       if (!firebaseUser) {
+        loadedPrefsUidRef.current = null;
         setProfile(null);
         setPrivateAccount(null);
         setDeviceKeys(null);
         setShowWelcome(false);
+        setAdminRole(null);
+        setUserModeration(null);
+        setEveryoneAnnouncements([]);
+        setTargetedAnnouncements([]);
+        setReceiptsMap({});
+        dismissedAnnIdsRef.current.clear();
+        deliveredWrittenRef.current.clear();
+        setSettings(loadLocalPrefs());
+      } else if (loadedPrefsUidRef.current !== firebaseUser.uid) {
+        loadedPrefsUidRef.current = firebaseUser.uid;
+        setSettings(loadLocalPrefs(firebaseUser.uid));
       }
     });
     return unsub;
@@ -204,12 +362,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       },
     );
 
-    const settingsRef = doc(db, 'users', uid, 'settings', 'preferences');
+    const settingsRefDoc = doc(db, 'users', uid, 'settings', 'preferences');
     const unsubSettings = onSnapshot(
-      settingsRef,
+      settingsRefDoc,
       (snap) => {
         if (snap.exists()) {
-          setSettings((prev) => ({ ...prev, ...(snap.data() as UserSettings) }));
+          // Sanitize snapshot to drop unknown fields and default enhancedVoiceQuality OFF on legacy docs
+          setSettings(sanitizeUserSettings(snap.data() as Record<string, unknown>));
         }
       },
       (error) => {
@@ -223,6 +382,258 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       unsubSettings();
     };
   }, [authReady, user]);
+
+  // Global appConfig listener (readable by all users, defaults cleanly when missing)
+  useEffect(() => {
+    const unsubConfig = onSnapshot(
+      doc(db, 'appConfig', 'global'),
+      (snap) => {
+        if (snap.exists()) {
+          const raw = snap.data() as Partial<AppGlobalConfig>;
+          setAppConfig({
+            ...DEFAULT_APP_GLOBAL_CONFIG,
+            ...raw,
+            featureFlags: {
+              ...DEFAULT_APP_GLOBAL_CONFIG.featureFlags,
+              ...(raw.featureFlags || {}),
+            },
+          });
+        } else {
+          setAppConfig(DEFAULT_APP_GLOBAL_CONFIG);
+        }
+      },
+      () => {
+        setAppConfig(DEFAULT_APP_GLOBAL_CONFIG);
+      },
+    );
+    return () => unsubConfig();
+  }, []);
+
+  // Admin role verification (bootstrap owners + dynamic adminAllowlist / admins/{uid})
+  useEffect(() => {
+    if (!authReady || !user || !user.emailVerified) {
+      setAdminRole(null);
+      return;
+    }
+    const emailLower = normalizeEmail(user.email);
+    if (isBootstrapOwnerEmail(emailLower)) {
+      setAdminRole('owner');
+      return;
+    }
+    if (!emailLower) {
+      setAdminRole(null);
+      return;
+    }
+
+    let allowActive = false;
+    let allowRole: AdminRole = 'admin';
+    let uidActive = false;
+    let uidRole: AdminRole = 'admin';
+
+    const syncRole = () => {
+      if (allowActive) setAdminRole(allowRole);
+      else if (uidActive) setAdminRole(uidRole);
+      else setAdminRole(null);
+    };
+
+    const unsubAllow = onSnapshot(
+      doc(db, 'adminAllowlist', emailLower),
+      (snap) => {
+        const data = snap.data();
+        allowActive = snap.exists() && data?.active === true;
+        allowRole = data?.role === 'owner' ? 'owner' : 'admin';
+        syncRole();
+      },
+      () => {
+        allowActive = false;
+        syncRole();
+      },
+    );
+
+    const unsubRec = onSnapshot(
+      doc(db, 'admins', user.uid),
+      (snap) => {
+        const data = snap.data();
+        uidActive = snap.exists() && data?.active === true;
+        uidRole = data?.role === 'owner' ? 'owner' : 'admin';
+        syncRole();
+      },
+      () => {
+        uidActive = false;
+        syncRole();
+      },
+    );
+
+    return () => {
+      unsubAllow();
+      unsubRec();
+    };
+  }, [authReady, user]);
+
+  // Live moderation state listener + automatic force-logout when sessionRevokedAt is newer
+  useEffect(() => {
+    if (!authReady || !user || !user.emailVerified) {
+      setUserModeration(null);
+      return;
+    }
+    const unsubMod = onSnapshot(
+      doc(db, 'userModeration', user.uid),
+      (snap) => {
+        if (!snap.exists()) {
+          setUserModeration(null);
+          return;
+        }
+        const mod = snap.data() as UserModeration;
+        setUserModeration(mod);
+
+        const revokedMs = mod.sessionRevokedAt?.toMillis?.() || 0;
+        const lastSignInMs = user.metadata.lastSignInTime
+          ? Date.parse(user.metadata.lastSignInTime)
+          : 0;
+        if (
+          revokedMs > 0 &&
+          lastSignInMs > 0 &&
+          revokedMs > lastSignInMs + 5000 &&
+          !isBootstrapOwnerEmail(user.email)
+        ) {
+          void signOut(auth);
+        }
+      },
+      () => {
+        setUserModeration(null);
+      },
+    );
+    return () => unsubMod();
+  }, [authReady, user]);
+
+  // Scoped one-time announcement listeners + permanent receipt tracking
+  useEffect(() => {
+    if (!authReady || !user || !user.emailVerified) {
+      setEveryoneAnnouncements([]);
+      setTargetedAnnouncements([]);
+      setReceiptsMap({});
+      return;
+    }
+    const uid = user.uid;
+
+    const unsubEveryone = onSnapshot(
+      query(
+        collection(db, 'announcements'),
+        where('status', '==', 'sent'),
+        where('audience', '==', 'everyone'),
+        limit(25),
+      ),
+      (snap) => {
+        setEveryoneAnnouncements(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AdminAnnouncement, 'id'>) })),
+        );
+      },
+      () => setEveryoneAnnouncements([]),
+    );
+
+    const unsubTargeted = onSnapshot(
+      query(
+        collection(db, 'announcements'),
+        where('status', '==', 'sent'),
+        where('targetUids', 'array-contains', uid),
+        limit(25),
+      ),
+      (snap) => {
+        setTargetedAnnouncements(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AdminAnnouncement, 'id'>) })),
+        );
+      },
+      () => setTargetedAnnouncements([]),
+    );
+
+    const unsubReceipts = onSnapshot(
+      collection(db, 'users', uid, 'announcementReceipts'),
+      (snap) => {
+        const next: Record<string, AnnouncementReceipt> = {};
+        snap.docs.forEach((d) => {
+          const rec = d.data() as AnnouncementReceipt;
+          next[rec.announcementId || d.id] = rec;
+        });
+        setReceiptsMap(next);
+      },
+      () => setReceiptsMap({}),
+    );
+
+    return () => {
+      unsubEveryone();
+      unsubTargeted();
+      unsubReceipts();
+    };
+  }, [authReady, user]);
+
+  const pendingAnnouncements = useMemo(() => {
+    const uid = user?.uid || '';
+    if (!uid) return [];
+    const byId = new Map<string, AdminAnnouncement>();
+    everyoneAnnouncements.forEach((a) => byId.set(a.id, a));
+    targetedAnnouncements.forEach((a) => byId.set(a.id, a));
+    return selectPendingAnnouncementsForUser({
+      uid,
+      announcements: Array.from(byId.values()),
+      receiptsByAnnouncementId: receiptsMap,
+    }).filter((a) => !dismissedAnnIdsRef.current.has(a.id));
+  }, [user?.uid, everyoneAnnouncements, targetedAnnouncements, receiptsMap]);
+
+  // Mark pending announcements as 'delivered' once surfaced to an online client
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid || pendingAnnouncements.length === 0) return;
+    pendingAnnouncements.forEach((ann) => {
+      if (receiptsMap[ann.id] || deliveredWrittenRef.current.has(ann.id)) return;
+      deliveredWrittenRef.current.add(ann.id);
+      void setDoc(doc(db, 'users', uid, 'announcementReceipts', ann.id), {
+        announcementId: ann.id,
+        uid,
+        status: 'delivered',
+        deliveredAt: serverTimestamp(),
+      }).catch(() => {
+        deliveredWrittenRef.current.delete(ann.id);
+      });
+    });
+  }, [user?.uid, pendingAnnouncements, receiptsMap]);
+
+  const dismissAnnouncement = useCallback(async (announcementId: string) => {
+    const uid = auth.currentUser?.uid;
+    if (!uid || !announcementId) return;
+    dismissedAnnIdsRef.current.add(announcementId);
+    // Optimistically reflect seen status locally
+    setReceiptsMap((prev) => ({
+      ...prev,
+      [announcementId]: {
+        announcementId,
+        uid,
+        status: 'seen',
+        deliveredAt: prev[announcementId]?.deliveredAt || null,
+        seenAt: null,
+      },
+    }));
+    const ref = doc(db, 'users', uid, 'announcementReceipts', announcementId);
+    const existing = receiptsMap[announcementId];
+    if (existing?.status === 'seen') return;
+    const persistSeen = () =>
+      existing
+        ? updateDoc(ref, {
+            status: 'seen',
+            seenAt: serverTimestamp(),
+          })
+        : setDoc(ref, {
+            announcementId,
+            uid,
+            status: 'seen',
+            deliveredAt: serverTimestamp(),
+            seenAt: serverTimestamp(),
+          });
+    try {
+      await persistSeen();
+    } catch {
+      await persistSeen().catch(() => {});
+    }
+  }, [receiptsMap]);
 
   // Provision client-side Web Crypto E2EE key bundle + publish public key & presence
   useEffect(() => {
@@ -271,21 +682,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           await updateDoc(deviceRef, { lastActiveAt: serverTimestamp() });
         }
 
-        // Set online presence (respects visibility setting)
-        const visibleState =
-          settings.showOnlineStatus && profile.statusVisibility !== 'invisible'
-            ? profile.statusVisibility || 'online'
-            : 'offline';
-        await setDoc(
-          doc(db, 'presence', user.uid),
-          {
+        // Start or update multi-session heartbeat presence (respects visibility setting)
+        const desiredState = (profile.statusVisibility || 'online') as
+          | 'online'
+          | 'idle'
+          | 'dnd'
+          | 'invisible';
+        if (!presenceControllerRef.current) {
+          presenceControllerRef.current = startPresenceSession({
             uid: user.uid,
-            state: visibleState,
+            initialState: desiredState,
             customStatus: profile.customStatus || '',
-            updatedAt: serverTimestamp(),
-          },
-          { merge: true },
-        );
+            showOnlineStatus: settings.showOnlineStatus,
+            platform,
+          });
+        } else {
+          await presenceControllerRef.current.setDesiredState(
+            settings.showOnlineStatus ? desiredState : 'invisible',
+            profile.customStatus || '',
+          );
+        }
       } catch (err) {
         console.error('Failed to sync device E2EE keys or presence:', err);
       }
@@ -293,28 +709,54 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     void initSecurityAndPresence();
 
-    const handleVisibility = () => {
-      if (!auth.currentUser) return;
-      const nextState = document.hidden ? 'idle' : 'online';
-      if (!settings.showOnlineStatus) return;
-      void setDoc(
-        doc(db, 'presence', auth.currentUser.uid),
-        {
-          uid: auth.currentUser.uid,
-          state: nextState,
-          customStatus: profile.customStatus || '',
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true },
-      ).catch(() => {});
-    };
-
-    document.addEventListener('visibilitychange', handleVisibility);
     return () => {
       cancelled = true;
-      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [authReady, user, profile?.uid, profile?.publicIdentityKey, profile?.statusVisibility, profile?.customStatus, settings.showOnlineStatus]);
+
+  // Clean up presence session when user signs out or component unmounts, and handle Electron before-quit
+  useEffect(() => {
+    if (!authReady || !user) {
+      presenceControllerRef.current?.stop();
+      presenceControllerRef.current = null;
+      return;
+    }
+
+    const desktopBridge = (
+      window as unknown as {
+        betterchatDesktop?: {
+          onBeforeQuit?: (cb: () => void) => () => void;
+          signalCleanupDone?: () => void;
+        };
+      }
+    ).betterchatDesktop;
+
+    const unsubQuit = desktopBridge?.onBeforeQuit?.(() => {
+      const controller = presenceControllerRef.current;
+      presenceControllerRef.current = null;
+      if (!controller) {
+        desktopBridge?.signalCleanupDone?.();
+        return;
+      }
+      void controller
+        .markOfflineAndStop()
+        .catch(() => {})
+        .finally(() => {
+          desktopBridge?.signalCleanupDone?.();
+        });
+    });
+
+    return () => {
+      unsubQuit?.();
+    };
+  }, [authReady, user]);
+
+  useEffect(() => {
+    return () => {
+      presenceControllerRef.current?.stop();
+      presenceControllerRef.current = null;
+    };
+  }, []);
 
   const checkUsernameAvailable = useCallback(async (rawUsername: string): Promise<boolean> => {
     const clean = rawUsername.trim().toLowerCase();
@@ -372,10 +814,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       });
 
       batch.set(doc(db, 'users', firebaseUser.uid, 'settings', 'preferences'), {
-        ...DEFAULT_USER_SETTINGS,
-        theme: settings.theme,
-        accent: settings.accent,
-        fontSize: settings.fontSize,
+        ...sanitizeUserSettings({
+          ...DEFAULT_USER_SETTINGS,
+          theme: settings.theme,
+          accent: settings.accent,
+          fontSize: settings.fontSize,
+        }),
         updatedAt: serverTimestamp(),
       });
 
@@ -567,23 +1011,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const updateUserSettings = useCallback(async (patch: Partial<UserSettings>) => {
-    setSettings((prev) => ({ ...prev, ...patch }));
-    if (!auth.currentUser) return;
-    const uid = auth.currentUser.uid;
+    const nextSettings = sanitizeUserSettings({
+      ...settingsRef.current,
+      ...patch,
+    });
+    settingsRef.current = nextSettings;
+    setSettings(nextSettings);
+    const uid = auth.currentUser?.uid;
+    saveLocalPrefs(nextSettings, uid);
+    if (!uid) return;
     try {
-      await setDoc(
-        doc(db, 'users', uid, 'settings', 'preferences'),
-        {
-          ...settings,
-          ...patch,
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true },
-      );
+      await setDoc(doc(db, 'users', uid, 'settings', 'preferences'), {
+        ...nextSettings,
+        updatedAt: serverTimestamp(),
+      });
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `users/${uid}/settings/preferences`);
     }
-  }, [settings]);
+  }, []);
 
   const updateBlockedUsers = useCallback(async (blockedUserIds: string[]) => {
     if (!auth.currentUser) return;
@@ -624,13 +1069,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(async () => {
-    if (auth.currentUser) {
+    if (presenceControllerRef.current) {
+      const controller = presenceControllerRef.current;
+      presenceControllerRef.current = null;
+      await controller.markOfflineAndStop().catch(() => {});
+    } else if (auth.currentUser) {
       try {
         await setDoc(
           doc(db, 'presence', auth.currentUser.uid),
           {
             uid: auth.currentUser.uid,
             state: 'offline',
+            lastHeartbeatMs: Date.now(),
             updatedAt: serverTimestamp(),
           },
           { merge: true },
@@ -640,6 +1090,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     }
     clearE2eeSessionCaches();
+    loadedPrefsUidRef.current = null;
+    setSettings(loadLocalPrefs());
     await signOut(auth);
   }, []);
 
@@ -652,6 +1104,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     await deleteDoc(doc(db, 'users', uid, 'private', 'account')).catch(() => {});
     await deleteDoc(doc(db, 'users', uid, 'settings', 'preferences')).catch(() => {});
+    if (presenceControllerRef.current) {
+      await presenceControllerRef.current.markOfflineAndStop().catch(() => {});
+      presenceControllerRef.current = null;
+    }
     await deleteDoc(doc(db, 'presence', uid)).catch(() => {});
     await deleteDoc(doc(db, 'users', uid)).catch(() => {});
     dismissedWelcomeUidsRef.current.delete(uid);
@@ -660,6 +1116,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [profile]);
 
   const needsOnboarding = Boolean(user && user.emailVerified && !profileLoading && !profile);
+  const isAdmin = Boolean(user && user.emailVerified && adminRole !== null);
+  const isBlockedByModeration = Boolean(user && !isAdmin && isModerationBlockingAccess(userModeration));
+  const messagingRestricted = Boolean(!isAdmin && isMessagingCurrentlyRestricted(userModeration));
+  const callsRestricted = Boolean(!isAdmin && isCallsCurrentlyRestricted(userModeration));
 
   const value = useMemo<AuthContextValue>(
     () => ({
@@ -672,6 +1132,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       needsOnboarding,
       showWelcome,
       profileLoading,
+      isAdmin,
+      adminRole,
+      appConfig,
+      userModeration,
+      isBlockedByModeration,
+      messagingRestricted,
+      callsRestricted,
+      pendingAnnouncements,
+      dismissAnnouncement,
       dismissWelcome,
       signInWithGoogle,
       loginWithEmail,
@@ -698,6 +1167,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       needsOnboarding,
       showWelcome,
       profileLoading,
+      isAdmin,
+      adminRole,
+      appConfig,
+      userModeration,
+      isBlockedByModeration,
+      messagingRestricted,
+      callsRestricted,
+      pendingAnnouncements,
+      dismissAnnouncement,
       dismissWelcome,
       signInWithGoogle,
       loginWithEmail,

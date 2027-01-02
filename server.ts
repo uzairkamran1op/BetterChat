@@ -19,6 +19,27 @@ import {
   getPublicS3EnvStatus,
   uploadObjectToS3,
 } from './server/s3Storage.ts';
+import {
+  buildIceServerResponse,
+  getPublicCallIceHealth,
+} from './server/iceConfig.ts';
+import {
+  AdminRateLimiter,
+  checkUserModerationRestriction,
+  verifyAdminBearerToken,
+} from './server/adminAuth.ts';
+
+const adminRateLimiter = new AdminRateLimiter(40, 60_000);
+const APP_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')) as {
+      version?: string;
+    };
+    return pkg.version || '2.0.0';
+  } catch {
+    return '2.0.0';
+  }
+})();
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
@@ -200,6 +221,19 @@ async function startServer() {
           return sendJsonError(res, 400, 'storage/invalid-media-type', 'Profile media must be an image.');
         }
 
+        const modCheck = await checkUserModerationRestriction({
+          user,
+          requireMessaging: scopeRaw !== 'profile',
+        });
+        if (!modCheck.allowed) {
+          return sendJsonError(
+            res,
+            403,
+            `moderation/${modCheck.status || 'restricted'}`,
+            modCheck.reason || 'Action restricted by moderation.',
+          );
+        }
+
         await authorizeStorageAccess({
           user,
           operation: 'upload',
@@ -307,6 +341,19 @@ async function startServer() {
 
       if (scopeRaw === 'profile' && !rawContentType.startsWith('image/') && rawContentType !== 'application/octet-stream') {
         return sendJsonError(res, 400, 'storage/invalid-media-type', 'Profile media must be an image.');
+      }
+
+      const modCheck = await checkUserModerationRestriction({
+        user,
+        requireMessaging: scopeRaw !== 'profile',
+      });
+      if (!modCheck.allowed) {
+        return sendJsonError(
+          res,
+          403,
+          `moderation/${modCheck.status || 'restricted'}`,
+          modCheck.reason || 'Action restricted by moderation.',
+        );
       }
 
       await authorizeStorageAccess({
@@ -493,6 +540,111 @@ async function startServer() {
     }
   });
 
+  // 6a. Non-secret WebRTC TURN/STUN readiness endpoint for Settings -> Voice & Calls
+  app.get('/api/calls/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    return res.json(getPublicCallIceHealth());
+  });
+
+  // 6b. Authenticated WebRTC ICE server configuration (STUN + optional TURN credentials)
+  app.get('/api/calls/ice-servers', async (req, res) => {
+    try {
+      const user = await verifyFirebaseBearerToken(req.get('authorization'));
+      const modCheck = await checkUserModerationRestriction({ user, requireCalls: true });
+      if (!modCheck.allowed) {
+        return sendJsonError(
+          res,
+          403,
+          `moderation/${modCheck.status || 'restricted'}`,
+          modCheck.reason || 'Voice calls are restricted on this account.',
+        );
+      }
+      const payload = buildIceServerResponse(user.uid);
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      return res.json(payload);
+    } catch (error) {
+      const e = error as Error & { statusCode?: number };
+      return sendJsonError(res, e.statusCode || 401, 'auth/unauthorized', e.message);
+    }
+  });
+
+  // 7a. Public non-secret runtime metadata endpoint
+  app.get('/api/config/public', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    return res.json({
+      app: 'BetterChat',
+      version: APP_VERSION,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // 7b. Verified Admin Console session validation (rate-limited, JWKS + allowlist/Firestore RBAC)
+  app.get('/api/admin/session/verify', adminRateLimiter.middleware(), async (req, res) => {
+    try {
+      const admin = await verifyAdminBearerToken(req.get('authorization'));
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      return res.json({
+        authorized: true,
+        uid: admin.uid,
+        email: admin.email,
+        role: admin.adminRole,
+        verifiedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      const e = error as Error & { statusCode?: number };
+      return sendJsonError(
+        res,
+        e.statusCode || 403,
+        'admin/unauthorized',
+        e.message || 'Administrator authorization required.',
+      );
+    }
+  });
+
+  // 7c. Admin-only platform health endpoint (no secrets exposed)
+  app.get('/api/admin/health', adminRateLimiter.middleware(), async (req, res) => {
+    try {
+      await verifyAdminBearerToken(req.get('authorization'));
+      const s3 = getPublicS3EnvStatus();
+      const ice = getPublicCallIceHealth();
+      const mem = process.memoryUsage();
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      return res.json({
+        status: 'ok',
+        version: APP_VERSION,
+        nodeVersion: process.version,
+        mode: IS_PRODUCTION ? 'production' : 'development',
+        uptimeSeconds: Math.floor(process.uptime()),
+        memoryRssMb: Math.round(mem.rss / (1024 * 1024)),
+        storage: {
+          configured: s3.configured,
+          bucket: s3.bucket,
+          endpointHost: s3.endpointHost,
+          region: s3.region,
+        },
+        calls: {
+          turnConfigured: ice.turnConfigured,
+          authMode: ice.authMode,
+          stunServerCount: ice.stunServerCount,
+        },
+        adminSdkStatus: {
+          mode: 'jwks-plus-firestore-rules',
+          iamPrivilegedOpsAvailable: false,
+          note: 'Server verifies Firebase ID tokens via public JWKS and enforces admin RBAC via Firestore Security Rules. Full Firebase Admin SDK custom-claims/Auth-revocation requires a user-owned Google Cloud project with IAM.',
+        },
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      const e = error as Error & { statusCode?: number };
+      return sendJsonError(
+        res,
+        e.statusCode || 403,
+        'admin/unauthorized',
+        e.message || 'Administrator authorization required.',
+      );
+    }
+  });
+
   // Unmatched /api routes return clean JSON 404
   app.use('/api', (_req, res) => {
     sendJsonError(res, 404, 'api/not-found', 'API endpoint not found.');
@@ -518,10 +670,11 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     const s3 = getPublicS3EnvStatus();
+    const ice = getPublicCallIceHealth();
     console.log(
       `BetterChat server listening on http://0.0.0.0:${PORT} (mode=${
         IS_PRODUCTION ? 'production' : 'development'
-      }, s3Configured=${s3.configured}, bucket=${s3.bucket || 'unset'})`,
+      }, s3Configured=${s3.configured}, bucket=${s3.bucket || 'unset'}, turnConfigured=${ice.turnConfigured}, turnMode=${ice.authMode})`,
     );
   });
 }

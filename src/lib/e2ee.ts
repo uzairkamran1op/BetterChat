@@ -498,7 +498,7 @@ export interface AttachmentKeyPayload {
   name: string;
   mimeType: string;
   size: number;
-  category: 'image' | 'video' | 'document';
+  category: 'image' | 'video' | 'audio' | 'document';
 }
 
 export async function encryptAttachmentBytes(

@@ -17,8 +17,74 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isVerifiedEmail() {
+      return isVerified() && request.auth.token.email is string;
+    }
+
+    function isBootstrapOwnerEmail() {
+      return isVerifiedEmail() && request.auth.token.email.lower() in [
+        'uzairking0908@gmail.com',
+        'ukplayzbusiness@gmail.com'
+      ];
+    }
+
+    function isAdmin() {
+      return isBootstrapOwnerEmail()
+        || (isVerifiedEmail()
+            && exists(/databases/$(database)/documents/adminAllowlist/$(request.auth.token.email.lower()))
+            && get(/databases/$(database)/documents/adminAllowlist/$(request.auth.token.email.lower())).data.active == true)
+        || (isVerifiedEmail()
+            && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+            && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true);
+    }
+
+    function isNotBanned() {
+      return isAdmin()
+        || !exists(/databases/$(database)/documents/userModeration/$(request.auth.uid))
+        || get(/databases/$(database)/documents/userModeration/$(request.auth.uid)).data.status == 'active'
+        || (get(/databases/$(database)/documents/userModeration/$(request.auth.uid)).data.status == 'suspended'
+            && ('suspensionEndsAt' in get(/databases/$(database)/documents/userModeration/$(request.auth.uid)).data)
+            && get(/databases/$(database)/documents/userModeration/$(request.auth.uid)).data.suspensionEndsAt is timestamp
+            && request.time > get(/databases/$(database)/documents/userModeration/$(request.auth.uid)).data.suspensionEndsAt);
+    }
+
+    function canSendMessages() {
+      return isAdmin() || (
+        isNotBanned()
+        && (!exists(/databases/$(database)/documents/userModeration/$(request.auth.uid))
+            || get(/databases/$(database)/documents/userModeration/$(request.auth.uid)).data.messagingRestricted != true)
+      );
+    }
+
+    function canStartCalls() {
+      return isAdmin() || (
+        isNotBanned()
+        && (!exists(/databases/$(database)/documents/userModeration/$(request.auth.uid))
+            || get(/databases/$(database)/documents/userModeration/$(request.auth.uid)).data.callsRestricted != true)
+      );
+    }
+
+    function registrationsAllowed() {
+      return isAdmin()
+        || !exists(/databases/$(database)/documents/appConfig/global)
+        || get(/databases/$(database)/documents/appConfig/global).data.disableRegistrations != true;
+    }
+
+    function groupCreationAllowed() {
+      return isAdmin()
+        || !exists(/databases/$(database)/documents/appConfig/global)
+        || get(/databases/$(database)/documents/appConfig/global).data.disableGroupCreation != true;
+    }
+
     function isOwner(uid) {
       return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidEmailKey(emailKey) {
+      return emailKey is string
+        && emailKey.size() >= 5
+        && emailKey.size() <= 180
+        && emailKey.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
     }
 
     function myTestFriendUid() {
@@ -106,7 +172,7 @@ service cloud.firestore {
           'theme', 'accent', 'fontSize', 'startupAnimation', 'startupSound',
           'reducedMotion', 'notificationSounds', 'messageNotifications',
           'friendNotifications', 'callNotifications', 'readReceipts',
-          'showOnlineStatus', 'showLastSeen', 'updatedAt'
+          'showOnlineStatus', 'showLastSeen', 'enhancedVoiceQuality', 'updatedAt'
         ])
         && data.theme in ['dark', 'light']
         && data.accent in ['mono', 'slate', 'emerald', 'cobalt', 'amber']
@@ -121,6 +187,7 @@ service cloud.firestore {
         && isOptionalBool(data, 'readReceipts')
         && isOptionalBool(data, 'showOnlineStatus')
         && isOptionalBool(data, 'showLastSeen')
+        && isOptionalBool(data, 'enhancedVoiceQuality')
         && data.updatedAt is timestamp;
     }
 
@@ -346,11 +413,165 @@ service cloud.firestore {
 
     function isValidPresence(data) {
       return data.keys().hasAll(['uid', 'state', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'state', 'customStatus', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'state', 'customStatus', 'lastHeartbeatMs', 'sessions', 'updatedAt'])
         && data.uid is string && data.uid == request.auth.uid
         && data.state in ['online', 'idle', 'dnd', 'offline']
         && isOptionalString(data, 'customStatus', 80)
+        && (!('lastHeartbeatMs' in data) || data.lastHeartbeatMs is number)
+        && (!('sessions' in data) || (data.sessions is map && data.sessions.size() <= 10))
         && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminAllowlist(data, expectedEmail) {
+      return data.keys().hasAll(['email', 'emailLower', 'role', 'active', 'addedByUid', 'addedByEmail', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'emailLower', 'role', 'active', 'addedByUid', 'addedByEmail', 'createdAt', 'updatedAt'])
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 180
+        && data.emailLower is string && data.emailLower == expectedEmail && isValidEmailKey(data.emailLower)
+        && data.role in ['owner', 'admin']
+        && data.active is bool
+        && data.addedByUid is string && isValidId(data.addedByUid)
+        && data.addedByEmail is string && data.addedByEmail.size() >= 3 && data.addedByEmail.size() <= 180
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRecord(data, expectedUid) {
+      return data.keys().hasAll(['uid', 'email', 'emailLower', 'role', 'active', 'addedByUid', 'addedByEmail', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'emailLower', 'role', 'active', 'addedByUid', 'addedByEmail', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == expectedUid && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 180
+        && data.emailLower is string && isValidEmailKey(data.emailLower)
+        && data.role in ['owner', 'admin']
+        && data.active is bool
+        && data.addedByUid is string && isValidId(data.addedByUid)
+        && data.addedByEmail is string && data.addedByEmail.size() >= 3 && data.addedByEmail.size() <= 180
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserModeration(data, expectedUid) {
+      return data.keys().hasAll(['uid', 'status', 'messagingRestricted', 'callsRestricted', 'reason', 'updatedByUid', 'updatedByEmail', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'status', 'suspensionEndsAt', 'messagingRestricted', 'callsRestricted',
+          'reason', 'sessionRevokedAt', 'updatedByUid', 'updatedByEmail', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == expectedUid && isValidId(data.uid)
+        && data.status in ['active', 'suspended', 'banned']
+        && (!('suspensionEndsAt' in data) || data.suspensionEndsAt == null || data.suspensionEndsAt is timestamp)
+        && data.messagingRestricted is bool
+        && data.callsRestricted is bool
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 500
+        && (!('sessionRevokedAt' in data) || data.sessionRevokedAt == null || data.sessionRevokedAt is timestamp)
+        && data.updatedByUid is string && isValidId(data.updatedByUid)
+        && data.updatedByEmail is string && data.updatedByEmail.size() >= 3 && data.updatedByEmail.size() <= 180
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAnnouncement(data) {
+      return data.keys().hasAll(['title', 'body', 'type', 'playSound', 'audience', 'status', 'createdByUid', 'createdByEmail', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'title', 'body', 'bannerUrl', 'type', 'playSound', 'audience',
+          'targetUids', 'targetGroupIds', 'status', 'scheduledFor', 'sentAt',
+          'recipientCount', 'createdByUid', 'createdByEmail', 'createdAt', 'updatedAt'
+        ])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 2000
+        && isOptionalString(data, 'bannerUrl', 1000)
+        && data.type in ['info', 'important', 'maintenance', 'update']
+        && data.playSound is bool
+        && data.audience in ['everyone', 'selected_users', 'selected_groups']
+        && isOptionalList(data, 'targetUids', 500)
+        && isOptionalList(data, 'targetGroupIds', 100)
+        && data.status in ['draft', 'scheduled', 'sent', 'archived']
+        && (!('scheduledFor' in data) || data.scheduledFor == null || data.scheduledFor is timestamp)
+        && (!('sentAt' in data) || data.sentAt == null || data.sentAt is timestamp)
+        && (!('recipientCount' in data) || (data.recipientCount is number && data.recipientCount >= 0))
+        && data.createdByUid is string && isValidId(data.createdByUid)
+        && data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 180
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAnnouncementReceipt(data, expectedUid, expectedAnnouncementId) {
+      return data.keys().hasAll(['announcementId', 'uid', 'status', 'deliveredAt'])
+        && data.keys().hasOnly(['announcementId', 'uid', 'status', 'deliveredAt', 'seenAt', 'deviceId'])
+        && data.announcementId is string && data.announcementId == expectedAnnouncementId && isValidId(data.announcementId)
+        && data.uid is string && data.uid == expectedUid && isValidId(data.uid)
+        && data.status in ['delivered', 'seen']
+        && data.deliveredAt is timestamp
+        && (!('seenAt' in data) || data.seenAt == null || data.seenAt is timestamp)
+        && isOptionalString(data, 'deviceId', 128);
+    }
+
+    function isValidAppConfig(data) {
+      return data.keys().hasAll([
+          'maintenanceMode', 'maintenanceMessage', 'disableRegistrations', 'disableGroupCreation',
+          'featureFlags', 'globalBannerEnabled', 'globalBannerText', 'globalBannerType', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'maintenanceMode', 'maintenanceMessage', 'maintenanceStartAt', 'maintenanceEndAt',
+          'disableRegistrations', 'disableGroupCreation', 'featureFlags',
+          'globalBannerEnabled', 'globalBannerText', 'globalBannerType',
+          'updatedByUid', 'updatedByEmail', 'updatedAt'
+        ])
+        && data.maintenanceMode is bool
+        && data.maintenanceMessage is string && data.maintenanceMessage.size() <= 600
+        && (!('maintenanceStartAt' in data) || data.maintenanceStartAt == null || data.maintenanceStartAt is timestamp)
+        && (!('maintenanceEndAt' in data) || data.maintenanceEndAt == null || data.maintenanceEndAt is timestamp)
+        && data.disableRegistrations is bool
+        && data.disableGroupCreation is bool
+        && data.featureFlags is map && data.featureFlags.size() <= 20
+        && data.globalBannerEnabled is bool
+        && data.globalBannerText is string && data.globalBannerText.size() <= 240
+        && data.globalBannerType in ['info', 'important', 'maintenance', 'update']
+        && isOptionalString(data, 'updatedByUid', 128)
+        && isOptionalString(data, 'updatedByEmail', 180)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReport(data) {
+      return data.keys().hasAll(['reporterUid', 'reportedUid', 'targetType', 'reason', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'reporterUid', 'reportedUid', 'targetType', 'conversationId', 'groupId',
+          'serverId', 'channelId', 'messageId', 'messageExcerpt', 'reason', 'details',
+          'status', 'decisionNote', 'reviewedByUid', 'reviewedByEmail', 'reviewedAt',
+          'createdAt', 'updatedAt'
+        ])
+        && data.reporterUid is string && isValidId(data.reporterUid)
+        && data.reportedUid is string && isValidId(data.reportedUid)
+        && data.targetType in ['user', 'message']
+        && isOptionalString(data, 'conversationId', 128)
+        && isOptionalString(data, 'groupId', 128)
+        && isOptionalString(data, 'serverId', 128)
+        && isOptionalString(data, 'channelId', 128)
+        && isOptionalString(data, 'messageId', 128)
+        && isOptionalString(data, 'messageExcerpt', 1000)
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 160
+        && isOptionalString(data, 'details', 1000)
+        && data.status in ['pending', 'reviewing', 'resolved', 'rejected']
+        && isOptionalString(data, 'decisionNote', 500)
+        && isOptionalString(data, 'reviewedByUid', 128)
+        && isOptionalString(data, 'reviewedByEmail', 180)
+        && (!('reviewedAt' in data) || data.reviewedAt == null || data.reviewedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['adminUid', 'adminEmail', 'action', 'targetType', 'targetId', 'reason', 'result', 'createdAt'])
+        && data.keys().hasOnly([
+          'adminUid', 'adminEmail', 'action', 'targetType', 'targetId',
+          'targetLabel', 'reason', 'result', 'createdAt'
+        ])
+        && data.adminUid is string && isValidId(data.adminUid)
+        && data.adminEmail is string && data.adminEmail.size() >= 3 && data.adminEmail.size() <= 180
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 80
+        && data.targetType is string && data.targetType.size() >= 1 && data.targetType.size() <= 60
+        && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 180
+        && isOptionalString(data, 'targetLabel', 160)
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 500
+        && data.result in ['success', 'failure']
+        && data.createdAt is timestamp;
     }
 
     function deterministicFriendshipId(uidA, uidB) {
@@ -422,8 +643,8 @@ service cloud.firestore {
     // --- Public User Directory (No PII) ---
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId);
-      allow list: if isVerified() && request.query.limit <= 20;
-      allow create: if isValidId(userId) && (
+      allow list: if (isVerified() && request.query.limit <= 20) || isAdmin();
+      allow create: if isValidId(userId) && registrationsAllowed() && (
         (isOwner(userId) && isValidUserProfile(incoming(), userId)) ||
         (isMyTestFriend(userId) && isValidUserProfile(incoming(), myTestFriendUid()))
       );
@@ -440,9 +661,9 @@ service cloud.firestore {
         ]);
       allow delete: if isValidId(userId) && (isOwner(userId) || isMyTestFriend(userId));
 
-      // Private PII Isolation (Owner Only)
+      // Private PII Isolation (Owner or Authorized Admin Only)
       match /private/{docId} {
-        allow get: if isOwner(userId) && docId == 'account';
+        allow get: if (isOwner(userId) || isAdmin()) && docId == 'account';
         allow create: if isOwner(userId) && docId == 'account' && isValidPrivateAccount(incoming());
         allow update: if isOwner(userId) && docId == 'account' && isValidPrivateAccount(incoming())
           && incoming().uid == existing().uid
@@ -451,17 +672,27 @@ service cloud.firestore {
         allow delete: if isOwner(userId) && docId == 'account';
       }
 
+      // Per-user Announcement Receipts (Permanent one-time seen tracking)
+      match /announcementReceipts/{announcementId} {
+        allow get: if (isOwner(userId) || isAdmin()) && isValidId(userId) && isValidId(announcementId);
+        allow list: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId) && isValidId(userId) && isValidId(announcementId)
+          && isValidAnnouncementReceipt(incoming(), userId, announcementId);
+        allow update: if isOwner(userId) && isValidId(userId) && isValidId(announcementId)
+          && isValidAnnouncementReceipt(incoming(), userId, announcementId)
+          && incoming().uid == existing().uid
+          && incoming().announcementId == existing().announcementId
+          && incoming().deliveredAt == existing().deliveredAt
+          && (existing().status != 'seen' || incoming().status == 'seen')
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'seenAt', 'deviceId']);
+        allow delete: if isAdmin();
+      }
+
       // User Settings (Owner Only)
       match /settings/{docId} {
         allow get: if isOwner(userId) && docId == 'preferences';
         allow create: if isOwner(userId) && docId == 'preferences' && isValidUserSettings(incoming());
-        allow update: if isOwner(userId) && docId == 'preferences' && isValidUserSettings(incoming())
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'theme', 'accent', 'fontSize', 'startupAnimation', 'startupSound',
-            'reducedMotion', 'notificationSounds', 'messageNotifications',
-            'friendNotifications', 'callNotifications', 'readReceipts',
-            'showOnlineStatus', 'showLastSeen', 'updatedAt'
-          ]);
+        allow update: if isOwner(userId) && docId == 'preferences' && isValidUserSettings(incoming());
         allow delete: if isOwner(userId) && docId == 'preferences';
       }
 
@@ -498,11 +729,11 @@ service cloud.firestore {
     // --- Presence ---
     match /presence/{userId} {
       allow get: if isSignedIn() && isValidId(userId);
-      allow list: if isVerified() && request.query.limit <= 50;
+      allow list: if (isVerified() && request.query.limit <= 50) || isAdmin();
       allow create: if isOwner(userId) && isValidId(userId) && isValidPresence(incoming());
       allow update: if isOwner(userId) && isValidId(userId) && isValidPresence(incoming())
         && incoming().uid == existing().uid
-        && incoming().diff(existing()).affectedKeys().hasOnly(['state', 'customStatus', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['state', 'customStatus', 'lastHeartbeatMs', 'sessions', 'updatedAt']);
       allow delete: if isOwner(userId) && isValidId(userId);
     }
 
@@ -603,6 +834,7 @@ service cloud.firestore {
         allow list: if isVerified() && isConversationParticipant(conversationId);
         allow create: if isVerified() && isValidId(messageId)
           && isConversationParticipant(conversationId)
+          && canSendMessages()
           && isValidDirectMessage(incoming())
           && (incoming().senderId == request.auth.uid || incoming().senderId == myTestFriendUid());
         allow update: if isVerified() && isValidId(messageId)
@@ -636,8 +868,11 @@ service cloud.firestore {
 
     // --- Group Chats ---
     match /groups/{groupId} {
-      allow get: if isVerified() && isValidId(groupId) && isGroupMember(groupId);
+      allow get: if isVerified() && isValidId(groupId) && (isGroupMember(groupId) || isAdmin());
+      allow list: if isAdmin();
       allow create: if isVerified() && isValidId(groupId)
+        && isNotBanned()
+        && groupCreationAllowed()
         && isValidGroup(incoming())
         && incoming().ownerId == request.auth.uid;
       allow update: if isVerified() && isValidId(groupId) && isValidGroup(incoming())
@@ -678,6 +913,7 @@ service cloud.firestore {
         allow get: if isVerified() && isValidId(messageId) && isGroupMember(groupId);
         allow list: if isVerified() && isGroupMember(groupId);
         allow create: if isVerified() && isValidId(messageId) && isGroupMember(groupId)
+          && canSendMessages()
           && isValidSharedMessage(incoming())
           && incoming().senderId == request.auth.uid;
         allow update: if isVerified() && isValidId(messageId) && isGroupMember(groupId)
@@ -691,13 +927,25 @@ service cloud.firestore {
         allow delete: if isVerified() && isValidId(messageId)
           && (existing().senderId == request.auth.uid || isGroupAdmin(groupId));
       }
+
+      match /typing/{typingUid} {
+        allow get, list: if isVerified() && isGroupMember(groupId);
+        allow create, update: if isVerified() && isOwner(typingUid) && isGroupMember(groupId)
+          && incoming().keys().hasAll(['uid', 'isTyping', 'updatedAt'])
+          && incoming().keys().hasOnly(['uid', 'isTyping', 'updatedAt'])
+          && incoming().uid == request.auth.uid
+          && incoming().isTyping is bool
+          && incoming().updatedAt is timestamp;
+        allow delete: if isVerified() && isOwner(typingUid);
+      }
     }
 
     // --- Servers & Communities ---
     match /servers/{serverId} {
-      allow get: if isVerified() && isValidId(serverId) && (isServerMember(serverId) || existing().isPublic == true);
-      allow list: if isVerified() && resource.data.isPublic == true;
+      allow get: if isVerified() && isValidId(serverId) && (isServerMember(serverId) || existing().isPublic == true || isAdmin());
+      allow list: if (isVerified() && resource.data.isPublic == true) || isAdmin();
       allow create: if isVerified() && isValidId(serverId)
+        && isNotBanned()
         && isValidServer(incoming())
         && incoming().ownerId == request.auth.uid;
       allow update: if isVerified() && isValidId(serverId) && isValidServer(incoming())
@@ -749,6 +997,7 @@ service cloud.firestore {
           allow get: if isVerified() && isValidId(messageId) && isServerMember(serverId);
           allow list: if isVerified() && isServerMember(serverId);
           allow create: if isVerified() && isValidId(messageId) && isServerMember(serverId)
+            && canSendMessages()
             && isValidSharedMessage(incoming())
             && incoming().senderId == request.auth.uid;
           allow update: if isVerified() && isValidId(messageId) && isServerMember(serverId)
@@ -778,10 +1027,10 @@ service cloud.firestore {
     // --- WebRTC Call Signaling ---
     match /calls/{callId} {
       allow get: if isVerified() && isValidId(callId)
-        && request.auth.uid in existing().participants;
-      allow list: if isVerified()
-        && request.auth.uid in resource.data.participants;
+        && (request.auth.uid in existing().participants || isAdmin());
+      allow list: if (isVerified() && request.auth.uid in resource.data.participants) || isAdmin();
       allow create: if isVerified() && isValidId(callId)
+        && canStartCalls()
         && isValidCallSession(incoming())
         && incoming().callerId == request.auth.uid
         && request.auth.uid in incoming().participants
@@ -808,9 +1057,124 @@ service cloud.firestore {
       }
     }
 
-    // --- Collection Group Rule for User's Own Group/Server Memberships ---
+    // --- Collection Group Rule for User's Own Group/Server Memberships (and Admin inspection) ---
     match /{path=**}/members/{memberUid} {
-      allow list: if isVerified() && resource.data.uid == request.auth.uid;
+      allow list: if (isVerified() && resource.data.uid == request.auth.uid) || isAdmin();
+    }
+
+    // --- Admin-only Collection Group Reads (PII emails & Announcement Receipts; NO DM messages!) ---
+    match /{path=**}/private/{docId} {
+      allow list: if isAdmin();
+    }
+
+    match /{path=**}/announcementReceipts/{announcementId} {
+      allow list: if isAdmin();
+    }
+
+    // --- Admin Allowlist (Add / Remove Admins; Owners Protected) ---
+    match /adminAllowlist/{emailLower} {
+      allow get: if isAdmin() || (isVerifiedEmail() && request.auth.token.email.lower() == emailLower);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidEmailKey(emailLower) && isValidAdminAllowlist(incoming(), emailLower);
+      allow update: if isAdmin() && isValidEmailKey(emailLower)
+        && isValidAdminAllowlist(incoming(), emailLower)
+        && !(emailLower in ['uzairking0908@gmail.com', 'ukplayzbusiness@gmail.com'] && incoming().active != true);
+      allow delete: if isAdmin() && isValidEmailKey(emailLower)
+        && !(emailLower in ['uzairking0908@gmail.com', 'ukplayzbusiness@gmail.com']);
+    }
+
+    // --- Materialized Admin Records ---
+    match /admins/{uid} {
+      allow get: if isAdmin() || isOwner(uid);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(uid) && isValidAdminRecord(incoming(), uid);
+      allow update: if isAdmin() && isValidId(uid) && isValidAdminRecord(incoming(), uid);
+      allow delete: if isAdmin() && isValidId(uid)
+        && !(existing().emailLower in ['uzairking0908@gmail.com', 'ukplayzbusiness@gmail.com']);
+    }
+
+    // --- User Moderation (Admin Write, Owner Read-Only for Enforcement) ---
+    match /userModeration/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(uid) && isValidUserModeration(incoming(), uid);
+      allow delete: if false;
+
+      match /history/{entryId} {
+        allow get, list: if isAdmin();
+        allow create: if isAdmin() && isValidId(entryId)
+          && incoming().keys().hasAll(['uid', 'action', 'reason', 'adminUid', 'adminEmail', 'createdAt'])
+          && incoming().uid == uid
+          && incoming().adminUid == request.auth.uid
+          && incoming().reason is string && incoming().reason.size() >= 1 && incoming().reason.size() <= 500
+          && incoming().createdAt is timestamp;
+        allow update, delete: if false;
+      }
+
+      match /notes/{noteId} {
+        allow get, list: if isAdmin();
+        allow create: if isAdmin() && isValidId(noteId)
+          && incoming().keys().hasAll(['uid', 'note', 'adminUid', 'adminEmail', 'createdAt'])
+          && incoming().keys().hasOnly(['uid', 'note', 'adminUid', 'adminEmail', 'createdAt'])
+          && incoming().uid == uid
+          && incoming().adminUid == request.auth.uid
+          && incoming().note is string && incoming().note.size() >= 1 && incoming().note.size() <= 1000
+          && incoming().createdAt is timestamp;
+        allow update, delete: if false;
+      }
+    }
+
+    // --- App-Wide & Targeted Announcements ---
+    match /announcements/{announcementId} {
+      allow get: if isAdmin() || (
+        isVerified() && existing().status == 'sent' && (
+          existing().audience == 'everyone'
+          || (existing().targetUids is list && request.auth.uid in existing().targetUids)
+        )
+      );
+      allow list: if isAdmin() || (
+        isVerified() && resource.data.status == 'sent' && (
+          resource.data.audience == 'everyone'
+          || (resource.data.targetUids is list && request.auth.uid in resource.data.targetUids)
+        )
+      );
+      allow create: if isAdmin() && isValidId(announcementId) && isValidAnnouncement(incoming());
+      allow update: if isAdmin() && isValidId(announcementId) && isValidAnnouncement(incoming())
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin() && isValidId(announcementId);
+    }
+
+    // --- Global Application Controls (Maintenance, Feature Flags, Public Banner) ---
+    match /appConfig/{configId} {
+      allow get: if configId == 'global';
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && configId == 'global' && isValidAppConfig(incoming());
+      allow delete: if false;
+    }
+
+    // --- Reports & Moderation Queue ---
+    match /reports/{reportId} {
+      allow get: if isAdmin() || (isVerified() && existing().reporterUid == request.auth.uid);
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(reportId)
+        && isValidReport(incoming())
+        && incoming().reporterUid == request.auth.uid
+        && incoming().status == 'pending';
+      allow update: if isAdmin() && isValidId(reportId)
+        && isValidReport(incoming())
+        && incoming().reporterUid == existing().reporterUid
+        && incoming().reportedUid == existing().reportedUid
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin() && isValidId(reportId);
+    }
+
+    // --- Append-Only Admin Audit Logs ---
+    match /auditLogs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().adminUid == request.auth.uid;
+      allow update, delete: if false;
     }
 
     // --- Notifications ---

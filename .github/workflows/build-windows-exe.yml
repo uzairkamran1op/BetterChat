@@ -293,6 +293,37 @@ jobs:
               exit 1
             }
 
+            # Verify automatic Desktop & Start Menu shortcuts were created and target the installed executable
+            $wsh = New-Object -ComObject WScript.Shell
+            $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "BetterChat.lnk"
+            $commonDesktopLnk = Join-Path ([Environment]::GetFolderPath("CommonDesktopDirectory")) "BetterChat.lnk"
+            $startMenuLnk = Join-Path ([Environment]::GetFolderPath("Programs")) "BetterChat.lnk"
+            $commonStartMenuLnk = Join-Path ([Environment]::GetFolderPath("CommonPrograms")) "BetterChat.lnk"
+
+            $foundDesktopLnk = if (Test-Path $desktopLnk) { $desktopLnk } elseif (Test-Path $commonDesktopLnk) { $commonDesktopLnk } else { $null }
+            $foundStartLnk = if (Test-Path $startMenuLnk) { $startMenuLnk } elseif (Test-Path $commonStartMenuLnk) { $commonStartMenuLnk } else { $null }
+
+            if (-not $foundDesktopLnk) {
+              Write-Error "Desktop shortcut BetterChat.lnk was not created by NSIS installer (checked $desktopLnk and $commonDesktopLnk)."
+              exit 1
+            }
+            if (-not $foundStartLnk) {
+              Write-Error "Start Menu shortcut BetterChat.lnk was not created by NSIS installer (checked $startMenuLnk and $commonStartMenuLnk)."
+              exit 1
+            }
+            $desktopTarget = $wsh.CreateShortcut($foundDesktopLnk).TargetPath
+            $startTarget = $wsh.CreateShortcut($foundStartLnk).TargetPath
+            Write-Host "Verified Desktop shortcut: $foundDesktopLnk -> $desktopTarget"
+            Write-Host "Verified Start Menu shortcut: $foundStartLnk -> $startTarget"
+            if (-not $desktopTarget.Equals($installedExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+              Write-Error "Desktop shortcut target '$desktopTarget' does not match installed executable '$installedExe'."
+              exit 1
+            }
+            if (-not $startTarget.Equals($installedExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+              Write-Error "Start Menu shortcut target '$startTarget' does not match installed executable '$installedExe'."
+              exit 1
+            }
+
             Write-Host "Running packaged NSIS BetterChat.exe smoke verification..."
             $env:BETTERCHAT_WINDOWS_SMOKE_OUT = $nsisReport
             $nsisRun = Start-Process -FilePath $installedExe -Wait -PassThru
@@ -333,6 +364,16 @@ jobs:
             $uninstaller = Join-Path $nsisInstallDir "Uninstall BetterChat.exe"
             if (Test-Path $uninstaller) {
               Start-Process -FilePath $uninstaller -ArgumentList "/S" -Wait -ErrorAction SilentlyContinue | Out-Null
+              Start-Sleep -Seconds 2
+              $leftoverShortcuts = @()
+              foreach ($lnk in @($foundDesktopLnk, $foundStartLnk)) {
+                if ($lnk -and (Test-Path $lnk)) { $leftoverShortcuts += $lnk }
+              }
+              if ($leftoverShortcuts.Count -gt 0) {
+                Write-Warning "Shortcuts remained after silent uninstall: $($leftoverShortcuts -join ', ')"
+              } else {
+                Write-Host "Verified BetterChat shortcuts removed on uninstall."
+              }
             }
             if (Test-Path $nsisInstallDir) { Remove-Item -Recurse -Force $nsisInstallDir -ErrorAction SilentlyContinue }
             if (Test-Path $nsisReport) { Remove-Item -Force $nsisReport -ErrorAction SilentlyContinue }
@@ -708,7 +749,7 @@ jobs:
           4. **Windows SmartScreen note:** If Windows shows *"Windows protected your PC"* because this build is unsigned, click **More info** and then **Run anyway**.
 
           ## Notes
-          - Built automatically on ``windows-latest`` with Node.js 22 LTS and ``electron-builder``.
+          - Built automatically on ``windows-latest`` with Node.js 24 LTS and ``electron-builder``.
           - Verified ``latest.yml`` version, filename, byte size, and Base64 SHA-512 hash match the real installer before publishing.
           - Private keys and ``.env`` files are never included in builds or releases.
           "@

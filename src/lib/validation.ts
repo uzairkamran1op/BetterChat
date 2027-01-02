@@ -45,11 +45,12 @@ export const channelNameSchema = z
   .min(1, 'Channel name is required.')
   .max(50, 'Channel name must be 50 characters or fewer.');
 
-export type AttachmentCategory = 'image' | 'video' | 'document';
+export type AttachmentCategory = 'image' | 'video' | 'audio' | 'document';
 
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
 export const MAX_DM_VIDEO_BYTES = 20 * 1024 * 1024; // 20 MB
 export const MAX_SHARED_VIDEO_BYTES = 15 * 1024 * 1024; // 15 MB
+export const MAX_AUDIO_BYTES = 12 * 1024 * 1024; // 12 MB
 export const MAX_DOCUMENT_BYTES = 15 * 1024 * 1024; // 15 MB
 export const MAX_UPLOAD_BYTES = MAX_DM_VIDEO_BYTES;
 
@@ -76,7 +77,16 @@ const EXTENSION_MIME_MAP: Record<string, string> = {
   '.mov': 'video/quicktime',
   '.ogv': 'video/ogg',
   '.mkv': 'video/x-matroska',
-  // Documents & Audio
+  // Audio / Voice
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/ogg',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
+  '.weba': 'audio/webm',
+  // Documents
   '.pdf': 'application/pdf',
   '.txt': 'text/plain',
   '.md': 'text/markdown',
@@ -93,11 +103,9 @@ const EXTENSION_MIME_MAP: Record<string, string> = {
   '.7z': 'application/x-7z-compressed',
   '.tar': 'application/x-tar',
   '.gz': 'application/gzip',
-  '.mp3': 'audio/mpeg',
-  '.wav': 'audio/wav',
-  '.m4a': 'audio/mp4',
-  '.ogg': 'audio/ogg',
 };
+
+const AUDIO_EXTENSIONS = ['.mp3', '.wav', '.m4a', '.ogg', '.opus', '.aac', '.flac', '.weba'];
 
 function getFileExtension(name: string): string {
   const idx = name.lastIndexOf('.');
@@ -106,7 +114,7 @@ function getFileExtension(name: string): string {
 }
 
 export function resolveFileMimeType(file: File): string {
-  const declared = (file.type || '').trim().toLowerCase();
+  const declared = (file.type || '').trim().toLowerCase().split(';')[0];
   const ext = getFileExtension(file.name);
   if (declared && declared !== 'application/octet-stream') {
     return declared;
@@ -115,10 +123,13 @@ export function resolveFileMimeType(file: File): string {
 }
 
 export function classifyAttachmentCategory(mimeType: string, fileName: string): AttachmentCategory {
-  const lowerMime = mimeType.toLowerCase();
+  const lowerMime = mimeType.toLowerCase().split(';')[0];
   const ext = getFileExtension(fileName);
   if (lowerMime.startsWith('image/') || ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.bmp'].includes(ext)) {
     return 'image';
+  }
+  if (lowerMime.startsWith('audio/') || AUDIO_EXTENSIONS.includes(ext)) {
+    return 'audio';
   }
   if (lowerMime.startsWith('video/') || ['.mp4', '.m4v', '.webm', '.mov', '.ogv', '.mkv'].includes(ext)) {
     return 'video';
@@ -159,6 +170,13 @@ export function validateUploadFile(
   if (options?.scope === 'profile' || category === 'image') {
     if (file.size > MAX_IMAGE_BYTES) {
       return `Images must be 10 MB or smaller (selected file is ${formatFileSize(file.size)}).`;
+    }
+    return null;
+  }
+
+  if (category === 'audio') {
+    if (file.size > MAX_AUDIO_BYTES) {
+      return `Voice/audio messages must be 12 MB or smaller (selected file is ${formatFileSize(file.size)}).`;
     }
     return null;
   }

@@ -111,6 +111,42 @@ app.whenReady().then(() => {
   });
 });
 
+let quitCleanupCompleted = false;
+let quitCleanupPending = false;
+
+ipcMain.on('bc:app-cleanup-done', () => {
+  if (quitCleanupPending) {
+    quitCleanupCompleted = true;
+    quitCleanupPending = false;
+    app.quit();
+  }
+});
+
+app.on('before-quit', (event) => {
+  if (quitCleanupCompleted || SMOKE_OUT_PATH) return;
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
+
+  if (!quitCleanupPending) {
+    event.preventDefault();
+    quitCleanupPending = true;
+    try {
+      mainWindow.webContents.send('bc:app-before-quit');
+    } catch {
+      quitCleanupCompleted = true;
+      quitCleanupPending = false;
+      app.quit();
+      return;
+    }
+    setTimeout(() => {
+      if (quitCleanupPending) {
+        quitCleanupCompleted = true;
+        quitCleanupPending = false;
+        app.quit();
+      }
+    }, 1200);
+  }
+});
+
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });

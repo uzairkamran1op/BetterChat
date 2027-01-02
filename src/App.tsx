@@ -7,7 +7,9 @@ import { Loader2 } from 'lucide-react';
 import { AuthScreen } from './components/auth/AuthScreen';
 import { OnboardingScreen } from './components/auth/OnboardingScreen';
 import { VerifyEmailScreen } from './components/auth/VerifyEmailScreen';
+import { BannedScreen } from './components/common/BannedScreen';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
+import { MaintenanceScreen } from './components/common/MaintenanceScreen';
 import { DesktopStorageSetupModal } from './components/desktop/DesktopStorageSetupModal';
 import { MainWorkspace } from './components/shell/MainWorkspace';
 import { StartupScreen } from './components/startup/StartupScreen';
@@ -25,8 +27,13 @@ function BetterChatRouter() {
     needsOnboarding,
     showWelcome,
     profileLoading,
+    isAdmin,
+    appConfig,
+    userModeration,
+    isBlockedByModeration,
     dismissWelcome,
     updateUserSettings,
+    logout,
   } = useAuth();
 
   const [startupDone, setStartupDone] = useState(!settings.startupAnimation);
@@ -66,6 +73,14 @@ function BetterChatRouter() {
         <UpdateModal />
       </>
     );
+  }
+
+  if (appConfig.maintenanceMode && !isAdmin) {
+    return <MaintenanceScreen config={appConfig} onSignOut={() => void logout()} />;
+  }
+
+  if (isBlockedByModeration && userModeration) {
+    return <BannedScreen moderation={userModeration} onSignOut={() => void logout()} />;
   }
 
   if (needsOnboarding) {

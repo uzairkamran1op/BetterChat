@@ -418,10 +418,25 @@ export async function uploadToAltareViaBackend(
 // Short-lived in-memory cache of presigned URLs (cleared well before 120s expiry)
 const presignCache = new Map<string, { url: string; expiresAt: number }>();
 
-export async function requestPresignedDownloadUrl(storageKey: string): Promise<string> {
-  const cached = presignCache.get(storageKey);
-  if (cached && cached.expiresAt > Date.now() + 15_000) {
-    return cached.url;
+export function invalidatePresignCache(storageKey?: string): void {
+  if (storageKey) {
+    presignCache.delete(storageKey);
+  } else {
+    presignCache.clear();
+  }
+}
+
+export async function requestPresignedDownloadUrl(
+  storageKey: string,
+  options?: { forceRefresh?: boolean },
+): Promise<string> {
+  if (options?.forceRefresh) {
+    presignCache.delete(storageKey);
+  } else {
+    const cached = presignCache.get(storageKey);
+    if (cached && cached.expiresAt > Date.now() + 15_000) {
+      return cached.url;
+    }
   }
 
   const desktop = getDesktopStorageBridge();
@@ -522,13 +537,17 @@ export async function deleteAltareObject(storageKey: string): Promise<void> {
   presignCache.delete(storageKey);
 }
 
-export async function resolveMediaUrl(rawUrl?: string): Promise<string | null> {
+export async function resolveMediaUrl(
+  rawUrl?: string,
+  options?: { forceRefresh?: boolean },
+): Promise<string | null> {
   if (!rawUrl) return null;
+  if (rawUrl.startsWith('blob:')) return null;
   if (!rawUrl.startsWith(ALTARE_MEDIA_PREFIX)) return rawUrl;
   const storageKey = rawUrl.slice(ALTARE_MEDIA_PREFIX.length);
   if (!storageKey) return null;
   try {
-    return await requestPresignedDownloadUrl(storageKey);
+    return await requestPresignedDownloadUrl(storageKey, options);
   } catch {
     return null;
   }

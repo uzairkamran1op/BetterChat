@@ -1,0 +1,21 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "status": {
+      "$uid": {
+        ".read": "auth != null",
+        "sessions": {
+          "$sessionId": {
+            ".write": "auth != null && auth.uid === $uid",
+            ".validate": "!newData.exists() || (newData.hasChildren(['state', 'lastHeartbeatMs']) && (newData.child('state').val() === 'online' || newData.child('state').val() === 'idle' || newData.child('state').val() === 'dnd') && newData.child('lastHeartbeatMs').isNumber())"
+          }
+        },
+        "lastChanged": {
+          ".write": "auth != null && auth.uid === $uid",
+          ".validate": "newData.isNumber()"
+        }
+      }
+    }
+  }
+}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   addDoc,
   collection,
@@ -11,12 +11,17 @@ import {
   orderBy,
   query,
   serverTimestamp,
+  updateDoc,
   where,
 } from 'firebase/firestore';
 import { useAuth } from '../../context/AuthContext';
 import { playNotificationTone } from '../../lib/audio';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { createNotification, fetchMultipleProfiles } from '../../lib/firestoreService';
+import {
+  deriveEffectivePresence,
+  type EffectivePresenceState,
+} from '../../lib/presenceService';
 import type {
   AppNotification,
   CallSession,
@@ -25,10 +30,13 @@ import type {
   Friendship,
   Group,
   NavSection,
+  PresenceRecord,
   Server,
   UserProfile,
 } from '../../types';
+import { AdminConsoleView } from '../admin/AdminConsoleView';
 import { ActiveCallOverlay } from '../calls/ActiveCallOverlay';
+import { AnnouncementModal } from '../common/AnnouncementModal';
 import { Sidebar } from '../layout/Sidebar';
 import { TitleBar } from '../layout/TitleBar';
 import { GlobalSearchModal } from '../modals/GlobalSearchModal';
@@ -43,7 +51,21 @@ import { ServersView } from '../views/ServersView';
 import { SettingsView } from '../views/SettingsView';
 
 export function MainWorkspace() {
-  const { user, profile, privateAccount, settings, deviceKeys, updateBlockedUsers } = useAuth();
+  const {
+    user,
+    profile,
+    privateAccount,
+    settings,
+    deviceKeys,
+    showWelcome,
+    isAdmin,
+    appConfig,
+    messagingRestricted,
+    callsRestricted,
+    pendingAnnouncements,
+    dismissAnnouncement,
+    updateBlockedUsers,
+  } = useAuth();
 
   const [section, setSection] = useState<NavSection>('home');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -57,6 +79,8 @@ export function MainWorkspace() {
   const [calls, setCalls] = useState<CallSession[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [profilesMap, setProfilesMap] = useState<Record<string, UserProfile>>({});
+  const [rawPresenceMap, setRawPresenceMap] = useState<Record<string, PresenceRecord>>({});
+  const [presenceTick, setPresenceTick] = useState(() => Date.now());
 
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
@@ -65,6 +89,7 @@ export function MainWorkspace() {
 
   const [friendsError, setFriendsError] = useState<string | null>(null);
   const [membershipVersion, setMembershipVersion] = useState(0);
+  const startingCallRef = useRef(false);
   const uid = user?.uid || '';
 
   // Keyboard shortcuts (Ctrl+K / Cmd+K search, Alt+1..5 quick nav)
@@ -211,10 +236,15 @@ export function MainWorkspace() {
         const uids = list.flatMap((c) => c.participants).filter((id) => id !== uid);
         void fetchMultipleProfiles(uids).then((map) => setProfilesMap((prev) => ({ ...prev, ...map })));
 
-        // Auto-surface incoming ringing call
-        const ringing = list.find((c) => c.calleeId === uid && c.status === 'ringing');
+        // Auto-surface fresh incoming ringing call (ignore stale > 60s)
+        const now = Date.now();
+        const ringing = list.find((c) => {
+          if (c.calleeId !== uid || c.status !== 'ringing') return false;
+          const createdMs = c.createdAt?.toMillis?.() || 0;
+          return !createdMs || now - createdMs < 60_000;
+        });
         if (ringing) {
-          setActiveCallId(ringing.id);
+          setActiveCallId((prev) => prev || ringing.id);
         }
       },
       (error) => handleFirestoreError(error, OperationType.LIST, 'calls'),
@@ -262,26 +292,123 @@ export function MainWorkspace() {
     );
   }, [uid, blockedIdsKey, privateAccount?.blockedUserIds]);
 
+  // Track unique peer UIDs for real-time presence subscriptions (capped to avoid listener explosion)
+  const watchedPresenceUids = useMemo(() => {
+    const set = new Set<string>();
+    if (uid) set.add(uid);
+    for (const f of friendships) {
+      f.participants.forEach((p) => {
+        if (p) set.add(p);
+      });
+    }
+    for (const c of conversations) {
+      c.participants.forEach((p) => {
+        if (p) set.add(p);
+      });
+    }
+    return Array.from(set).sort().slice(0, 60);
+  }, [uid, friendships, conversations]);
+  const watchedPresenceKey = watchedPresenceUids.join(',');
+
+  useEffect(() => {
+    if (!uid || watchedPresenceUids.length === 0) return;
+    const unsubs = watchedPresenceUids.map((targetUid) =>
+      onSnapshot(
+        doc(db, 'presence', targetUid),
+        (snap) => {
+          setRawPresenceMap((prev) => {
+            if (!snap.exists()) {
+              if (!(targetUid in prev)) return prev;
+              const next = { ...prev };
+              delete next[targetUid];
+              return next;
+            }
+            return { ...prev, [targetUid]: snap.data() as PresenceRecord };
+          });
+        },
+        () => {
+          // non-blocking
+        },
+      ),
+    );
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [uid, watchedPresenceKey]);
+
+  // Periodic tick to auto-expire stale heartbeats to 'offline'
+  useEffect(() => {
+    const timer = window.setInterval(() => setPresenceTick(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const presenceMap = useMemo<Record<string, EffectivePresenceState>>(() => {
+    const map: Record<string, EffectivePresenceState> = {};
+    for (const [targetUid, record] of Object.entries(rawPresenceMap)) {
+      map[targetUid] = deriveEffectivePresence(record, presenceTick);
+    }
+    return map;
+  }, [rawPresenceMap, presenceTick]);
+
   const handleStartCall = async (peerUid: string, mode: 'audio' | 'video') => {
-    if (!profile || !peerUid) return;
-    const refDoc = await addDoc(collection(db, 'calls'), {
-      callerId: profile.uid,
-      calleeId: peerUid,
-      participants: [profile.uid, peerUid].sort(),
-      mode,
-      status: 'ringing',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+    if (!profile || !peerUid || peerUid === profile.uid) return;
+    if (callsRestricted) return;
+    if (mode === 'audio' && !appConfig.featureFlags.voiceCalls) return;
+    if (mode === 'video' && !appConfig.featureFlags.videoCalls) return;
+    if (startingCallRef.current) return;
+
+    // Prevent duplicate concurrent calls
+    const now = Date.now();
+    const existingActive = calls.find((c) => {
+      if (c.status === 'active') return true;
+      if (c.status === 'ringing') {
+        const createdMs = c.createdAt?.toMillis?.() || 0;
+        return !createdMs || now - createdMs < 60_000;
+      }
+      return false;
     });
-    setActiveCallId(refDoc.id);
-    await createNotification({
-      recipientUid: peerUid,
-      actorUid: profile.uid,
-      type: 'call_incoming',
-      title: `Incoming ${mode} call from ${profile.fullName}`,
-      body: `@${profile.username}`,
-      targetId: refDoc.id,
-    });
+    if (existingActive) {
+      setActiveCallId(existingActive.id);
+      return;
+    }
+
+    // Expire any stale ringing call docs to the same peer
+    const staleCalls = calls.filter(
+      (c) =>
+        c.status === 'ringing' &&
+        c.participants.includes(peerUid) &&
+        now - (c.createdAt?.toMillis?.() || 0) >= 60_000,
+    );
+    for (const stale of staleCalls) {
+      void updateDoc(doc(db, 'calls', stale.id), {
+        status: 'missed',
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+
+    startingCallRef.current = true;
+    try {
+      const refDoc = await addDoc(collection(db, 'calls'), {
+        callerId: profile.uid,
+        calleeId: peerUid,
+        participants: [profile.uid, peerUid].sort(),
+        mode,
+        status: 'ringing',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setActiveCallId(refDoc.id);
+      await createNotification({
+        recipientUid: peerUid,
+        actorUid: profile.uid,
+        type: 'call_incoming',
+        title: `Incoming ${mode} call from ${profile.fullName}`,
+        body: `@${profile.username}`,
+        targetId: refDoc.id,
+      });
+    } finally {
+      startingCallRef.current = false;
+    }
   };
 
   const handleNavigate = (
@@ -308,6 +435,22 @@ export function MainWorkspace() {
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--bc-canvas)] text-[var(--bc-text)]">
       <TitleBar onOpenSearch={() => setSearchOpen(true)} />
 
+      {appConfig.globalBannerEnabled && appConfig.globalBannerText && (
+        <div
+          className={`px-4 py-2 text-center text-xs font-medium border-b border-[var(--bc-border)] ${
+            appConfig.globalBannerType === 'maintenance'
+              ? 'bg-rose-500/15 text-rose-300'
+              : appConfig.globalBannerType === 'important'
+                ? 'bg-amber-500/15 text-amber-300'
+                : appConfig.globalBannerType === 'update'
+                  ? 'bg-emerald-500/15 text-emerald-300'
+                  : 'bg-[var(--bc-surface-muted)] text-[var(--bc-text)]'
+          }`}
+        >
+          {appConfig.globalBannerText}
+        </div>
+      )}
+
       <div className="flex-1 flex min-h-0 overflow-hidden">
         <Sidebar
           active={section}
@@ -316,6 +459,7 @@ export function MainWorkspace() {
           unreadNotifications={unreadNotifications}
           pendingRequests={incomingRequests.length}
           activeCallCount={activeCall ? 1 : 0}
+          isAdmin={isAdmin}
         />
 
         <main className="flex-1 min-w-0 min-h-0 overflow-hidden">
@@ -329,6 +473,7 @@ export function MainWorkspace() {
               groups={groups}
               servers={servers}
               profilesMap={profilesMap}
+              presenceMap={presenceMap}
               keyFingerprint={deviceKeys?.fingerprint}
               onNavigate={handleNavigate}
             />
@@ -341,7 +486,9 @@ export function MainWorkspace() {
               conversations={conversations}
               selectedConversationId={selectedConversationId}
               profilesMap={profilesMap}
+              presenceMap={presenceMap}
               readReceiptsEnabled={settings.readReceipts}
+              messagingRestricted={messagingRestricted}
               onSelectConversation={setSelectedConversationId}
               onStartCall={(peerUid, mode) => void handleStartCall(peerUid, mode)}
               onGoToFriends={() => setSection('friends')}
@@ -356,6 +503,7 @@ export function MainWorkspace() {
               outgoingRequests={outgoingRequests}
               blockedUserIds={privateAccount?.blockedUserIds || []}
               profilesMap={profilesMap}
+              presenceMap={presenceMap}
               onOpenConversation={(convId) => {
                 setSelectedConversationId(convId);
                 setSection('messages');
@@ -369,10 +517,14 @@ export function MainWorkspace() {
           {section === 'groups' && (
             <GroupsView
               currentProfile={profile}
+              deviceKeys={deviceKeys}
               groups={groups}
               selectedGroupId={selectedGroupId}
               friendships={friendships}
               profilesMap={profilesMap}
+              presenceMap={presenceMap}
+              messagingRestricted={messagingRestricted}
+              disableGroupCreation={!isAdmin && appConfig.disableGroupCreation}
               onSelectGroup={setSelectedGroupId}
               onRefreshGroups={refreshMemberships}
             />
@@ -395,6 +547,7 @@ export function MainWorkspace() {
               friendships={friendships}
               calls={calls}
               profilesMap={profilesMap}
+              presenceMap={presenceMap}
               onStartCall={(peerUid, mode) => void handleStartCall(peerUid, mode)}
             />
           )}
@@ -405,6 +558,13 @@ export function MainWorkspace() {
 
           {section === 'profile' && <ProfileView />}
           {section === 'settings' && <SettingsView />}
+          {section === 'admin' && isAdmin && (
+            <AdminConsoleView
+              currentAdminUid={profile.uid}
+              currentAdminEmail={user?.email || ''}
+              onExitToApp={() => setSection('home')}
+            />
+          )}
         </main>
       </div>
 
@@ -417,12 +577,23 @@ export function MainWorkspace() {
         onNavigate={handleNavigate}
       />
 
+      {!showWelcome && pendingAnnouncements.length > 0 && (
+        <AnnouncementModal
+          announcement={pendingAnnouncements[0]}
+          soundEnabled={settings.notificationSounds}
+          onDismissSeen={(id) => void dismissAnnouncement(id)}
+        />
+      )}
+
       {activeCall && (
         <ActiveCallOverlay
           call={activeCall}
           currentUid={profile.uid}
           peerProfile={profilesMap[activeCallPeerUid]}
           soundEnabled={settings.callNotifications && settings.notificationSounds}
+          enhancedVoiceQuality={
+            Boolean(settings.enhancedVoiceQuality) && appConfig.featureFlags.enhancedVoiceQuality
+          }
           onClose={() => setActiveCallId(null)}
         />
       )}

@@ -57,6 +57,7 @@
         "readReceipts": { "type": "boolean" },
         "showOnlineStatus": { "type": "boolean" },
         "showLastSeen": { "type": "boolean" },
+        "enhancedVoiceQuality": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["theme", "accent", "fontSize", "updatedAt"]
@@ -306,22 +307,178 @@
     },
     "Presence": {
       "title": "Presence",
-      "description": "Live user online presence status.",
+      "description": "Live multi-session user online presence status.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "state": { "type": "string", "enum": ["online", "idle", "dnd", "offline"] },
         "customStatus": { "type": "string", "maxLength": 80 },
+        "lastHeartbeatMs": { "type": "number" },
+        "sessions": { "type": "object" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "state", "updatedAt"]
+    },
+    "AdminAllowlist": {
+      "title": "AdminAllowlist",
+      "description": "Authorized admin email allowlist managed by administrators.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 180 },
+        "emailLower": { "type": "string", "maxLength": 180 },
+        "role": { "type": "string", "enum": ["owner", "admin"] },
+        "active": { "type": "boolean" },
+        "addedByUid": { "type": "string", "maxLength": 128 },
+        "addedByEmail": { "type": "string", "maxLength": 180 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "emailLower", "role", "active", "addedByUid", "addedByEmail", "createdAt", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Materialized admin user role document keyed by UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 180 },
+        "emailLower": { "type": "string", "maxLength": 180 },
+        "role": { "type": "string", "enum": ["owner", "admin"] },
+        "active": { "type": "boolean" },
+        "addedByUid": { "type": "string", "maxLength": 128 },
+        "addedByEmail": { "type": "string", "maxLength": 180 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "emailLower", "role", "active", "addedByUid", "addedByEmail", "createdAt", "updatedAt"]
+    },
+    "UserModeration": {
+      "title": "UserModeration",
+      "description": "Admin-controlled account moderation and restriction state.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "suspended", "banned"] },
+        "suspensionEndsAt": { "type": "string", "format": "date-time" },
+        "messagingRestricted": { "type": "boolean" },
+        "callsRestricted": { "type": "boolean" },
+        "reason": { "type": "string", "maxLength": 500 },
+        "sessionRevokedAt": { "type": "string", "format": "date-time" },
+        "updatedByUid": { "type": "string", "maxLength": 128 },
+        "updatedByEmail": { "type": "string", "maxLength": 180 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "status", "messagingRestricted", "callsRestricted", "reason", "updatedByUid", "updatedByEmail", "updatedAt"]
+    },
+    "Announcement": {
+      "title": "Announcement",
+      "description": "App-wide or targeted announcement delivered once per recipient.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "bannerUrl": { "type": "string", "maxLength": 1000 },
+        "type": { "type": "string", "enum": ["info", "important", "maintenance", "update"] },
+        "playSound": { "type": "boolean" },
+        "audience": { "type": "string", "enum": ["everyone", "selected_users", "selected_groups"] },
+        "targetUids": { "type": "array" },
+        "targetGroupIds": { "type": "array" },
+        "status": { "type": "string", "enum": ["draft", "scheduled", "sent", "archived"] },
+        "scheduledFor": { "type": "string", "format": "date-time" },
+        "sentAt": { "type": "string", "format": "date-time" },
+        "recipientCount": { "type": "number" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByEmail": { "type": "string", "maxLength": 180 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "body", "type", "playSound", "audience", "status", "createdByUid", "createdByEmail", "createdAt", "updatedAt"]
+    },
+    "AnnouncementReceipt": {
+      "title": "AnnouncementReceipt",
+      "description": "Per-user delivery and permanent seen record for announcements.",
+      "type": "object",
+      "properties": {
+        "announcementId": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["delivered", "seen"] },
+        "deliveredAt": { "type": "string", "format": "date-time" },
+        "seenAt": { "type": "string", "format": "date-time" },
+        "deviceId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["announcementId", "uid", "status", "deliveredAt"]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Global application maintenance mode, gates, feature flags, and banner.",
+      "type": "object",
+      "properties": {
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceMessage": { "type": "string", "maxLength": 600 },
+        "maintenanceStartAt": { "type": "string", "format": "date-time" },
+        "maintenanceEndAt": { "type": "string", "format": "date-time" },
+        "disableRegistrations": { "type": "boolean" },
+        "disableGroupCreation": { "type": "boolean" },
+        "featureFlags": { "type": "object" },
+        "globalBannerEnabled": { "type": "boolean" },
+        "globalBannerText": { "type": "string", "maxLength": 240 },
+        "globalBannerType": { "type": "string", "enum": ["info", "important", "maintenance", "update"] },
+        "updatedByUid": { "type": "string", "maxLength": 128 },
+        "updatedByEmail": { "type": "string", "maxLength": 180 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["maintenanceMode", "maintenanceMessage", "disableRegistrations", "disableGroupCreation", "featureFlags", "globalBannerEnabled", "globalBannerText", "globalBannerType", "updatedAt"]
+    },
+    "Report": {
+      "title": "Report",
+      "description": "User or message moderation report submitted by a user.",
+      "type": "object",
+      "properties": {
+        "reporterUid": { "type": "string", "maxLength": 128 },
+        "reportedUid": { "type": "string", "maxLength": 128 },
+        "targetType": { "type": "string", "enum": ["user", "message"] },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "groupId": { "type": "string", "maxLength": 128 },
+        "serverId": { "type": "string", "maxLength": 128 },
+        "channelId": { "type": "string", "maxLength": 128 },
+        "messageId": { "type": "string", "maxLength": 128 },
+        "messageExcerpt": { "type": "string", "maxLength": 1000 },
+        "reason": { "type": "string", "maxLength": 160 },
+        "details": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["pending", "reviewing", "resolved", "rejected"] },
+        "decisionNote": { "type": "string", "maxLength": 500 },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedByEmail": { "type": "string", "maxLength": 180 },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reporterUid", "reportedUid", "targetType", "reason", "status", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable append-only administrative action log.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string", "maxLength": 128 },
+        "adminEmail": { "type": "string", "maxLength": 180 },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetType": { "type": "string", "maxLength": 60 },
+        "targetId": { "type": "string", "maxLength": 180 },
+        "targetLabel": { "type": "string", "maxLength": 160 },
+        "reason": { "type": "string", "maxLength": 500 },
+        "result": { "type": "string", "enum": ["success", "failure"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "adminEmail", "action", "targetType", "targetId", "reason", "result", "createdAt"]
     }
   },
   "firestore": {
     "/users/{userId}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "Public profile directory (no PII)." },
-    "/users/{userId}/private/account": { "schema": { "$ref": "#/entities/PrivateAccount" }, "description": "Owner-only PII record." },
+    "/users/{userId}/private/account": { "schema": { "$ref": "#/entities/PrivateAccount" }, "description": "Owner-only PII record (readable by authorized admins)." },
     "/users/{userId}/settings/preferences": { "schema": { "$ref": "#/entities/UserSettings" }, "description": "Owner-only preferences." },
     "/users/{userId}/devices/{deviceId}": { "schema": { "$ref": "#/entities/DeviceRecord" }, "description": "Public device identity keys." },
+    "/users/{userId}/announcementReceipts/{announcementId}": { "schema": { "$ref": "#/entities/AnnouncementReceipt" }, "description": "Per-user delivery/seen receipt for announcements." },
     "/usernames/{usernameLower}": { "schema": { "$ref": "#/entities/UsernameClaim" }, "description": "Atomic unique username registry." },
     "/friendRequests/{requestId}": { "schema": { "$ref": "#/entities/FriendRequest" }, "description": "Friend request documents." },
     "/friendships/{friendshipId}": { "schema": { "$ref": "#/entities/Friendship" }, "description": "Confirmed friendships." },
@@ -331,6 +488,7 @@
     "/groups/{groupId}": { "schema": { "$ref": "#/entities/Group" }, "description": "Group chat metadata." },
     "/groups/{groupId}/members/{userId}": { "schema": { "$ref": "#/entities/GroupMember" }, "description": "Group membership subcollection." },
     "/groups/{groupId}/messages/{messageId}": { "schema": { "$ref": "#/entities/SharedMessage" }, "description": "Group messages." },
+    "/groups/{groupId}/typing/{userId}": { "schema": "TypingIndicator", "description": "Live group typing indicator state." },
     "/servers/{serverId}": { "schema": { "$ref": "#/entities/Server" }, "description": "Community server metadata." },
     "/servers/{serverId}/members/{userId}": { "schema": { "$ref": "#/entities/ServerMember" }, "description": "Server membership and roles." },
     "/servers/{serverId}/channels/{channelId}": { "schema": { "$ref": "#/entities/Channel" }, "description": "Server channels." },
@@ -339,6 +497,15 @@
     "/calls/{callId}": { "schema": { "$ref": "#/entities/CallSession" }, "description": "WebRTC signaling sessions." },
     "/calls/{callId}/candidates/{candidateId}": { "schema": { "$ref": "#/entities/IceCandidate" }, "description": "WebRTC ICE candidates." },
     "/notifications/{notificationId}": { "schema": { "$ref": "#/entities/Notification" }, "description": "User notifications." },
-    "/presence/{userId}": { "schema": { "$ref": "#/entities/Presence" }, "description": "User online presence." }
+    "/presence/{userId}": { "schema": { "$ref": "#/entities/Presence" }, "description": "User online presence." },
+    "/adminAllowlist/{emailLower}": { "schema": { "$ref": "#/entities/AdminAllowlist" }, "description": "Authorized admin email allowlist." },
+    "/admins/{uid}": { "schema": { "$ref": "#/entities/AdminRecord" }, "description": "Materialized admin records." },
+    "/userModeration/{uid}": { "schema": { "$ref": "#/entities/UserModeration" }, "description": "Account bans, suspensions, and restrictions." },
+    "/userModeration/{uid}/history/{entryId}": { "schema": "ModerationHistoryEntry", "description": "Append-only user moderation history." },
+    "/userModeration/{uid}/notes/{noteId}": { "schema": "ModerationNote", "description": "Admin-only internal moderation notes." },
+    "/announcements/{announcementId}": { "schema": { "$ref": "#/entities/Announcement" }, "description": "Admin announcements." },
+    "/appConfig/global": { "schema": { "$ref": "#/entities/AppConfig" }, "description": "Global maintenance, gates, and feature flags." },
+    "/reports/{reportId}": { "schema": { "$ref": "#/entities/Report" }, "description": "User/message moderation reports." },
+    "/auditLogs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Immutable append-only admin audit logs." }
   }
 }

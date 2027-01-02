@@ -5,6 +5,7 @@ import {
   MessageSquare,
   Phone,
   Settings,
+  ShieldCheck,
   User,
   Users,
   UsersRound,
@@ -19,6 +20,7 @@ interface SidebarProps {
   unreadNotifications: number;
   pendingRequests: number;
   activeCallCount: number;
+  isAdmin?: boolean;
 }
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof Home }> = [
@@ -40,11 +42,16 @@ export function Sidebar({
   unreadNotifications,
   pendingRequests,
   activeCallCount,
+  isAdmin = false,
 }: SidebarProps) {
+  const items = isAdmin
+    ? [...NAV_ITEMS, { id: 'admin' as NavSection, label: 'Admin Console', icon: ShieldCheck }]
+    : NAV_ITEMS;
+
   return (
     <aside className="w-[72px] lg:w-60 shrink-0 flex flex-col justify-between border-r border-[var(--bc-border)] bg-[var(--bc-surface)]">
       <nav aria-label="Primary navigation" className="p-2.5 lg:p-3 space-y-0.5 overflow-y-auto">
-        {NAV_ITEMS.map((item) => {
+        {items.map((item) => {
           const Icon = item.icon;
           const isActive = active === item.id;
           const count =

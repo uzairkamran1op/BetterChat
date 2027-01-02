@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { collection, doc, onSnapshot, query, updateDoc, where } from 'firebase/firestore';
 import {
   Accessibility,
+  AlertTriangle,
   ArrowDownToLine,
   Bell,
   CheckCircle2,
@@ -12,6 +13,7 @@ import {
   Loader2,
   LogOut,
   Palette,
+  Phone,
   RefreshCw,
   RotateCcw,
   Shield,
@@ -31,6 +33,8 @@ import {
   type DesktopConnectionResult,
   type DesktopStorageStatus,
 } from '../../lib/storageApi';
+import { detectAudioEnhancementCapabilities } from '../../lib/audioEnhancement';
+import { fetchCallIceHealth, type CallIceHealth } from '../../lib/webrtc';
 import {
   BETTERCHAT_BRAND,
   type AccentOption,
@@ -43,6 +47,7 @@ import { BetterChatLogo } from '../common/BetterChatLogo';
 type SettingsTab =
   | 'account'
   | 'appearance'
+  | 'voice'
   | 'notifications'
   | 'privacy'
   | 'security'
@@ -81,6 +86,9 @@ export function SettingsView() {
   const [desktopStorageStatus, setDesktopStorageStatus] = useState<DesktopStorageStatus | null>(null);
   const [desktopConnCheck, setDesktopConnCheck] = useState<DesktopConnectionResult | null>(null);
   const [testingDesktopConn, setTestingDesktopConn] = useState(false);
+  const [iceHealth, setIceHealth] = useState<CallIceHealth | null>(null);
+  const [loadingIceHealth, setLoadingIceHealth] = useState(false);
+  const audioCaps = useMemo(() => detectAudioEnhancementCapabilities(), []);
 
   useEffect(() => {
     if (!isDesktopStorage || tab !== 'security') return;
@@ -117,9 +125,26 @@ export function SettingsView() {
     return unsub;
   }, [user?.uid, tab]);
 
+  useEffect(() => {
+    if (tab !== 'voice') return;
+    let active = true;
+    setLoadingIceHealth(true);
+    void fetchCallIceHealth()
+      .then((res) => {
+        if (active) setIceHealth(res);
+      })
+      .finally(() => {
+        if (active) setLoadingIceHealth(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [tab]);
+
   const tabs: Array<{ id: SettingsTab; label: string; icon: typeof User }> = [
     { id: 'account', label: 'Account', icon: User },
     { id: 'appearance', label: 'Appearance', icon: Palette },
+    { id: 'voice', label: 'Voice & Calls', icon: Phone },
     { id: 'notifications', label: 'Notifications', icon: Bell },
     { id: 'privacy', label: 'Privacy', icon: Shield },
     { id: 'security', label: 'Security', icon: Shield },
@@ -147,6 +172,7 @@ export function SettingsView() {
       <button
         type="button"
         role="switch"
+        aria-label={label}
         aria-checked={checked}
         onClick={() => onChange(!checked)}
         className={`w-11 h-6 rounded-full p-0.5 transition-colors cursor-pointer shrink-0 ${
@@ -331,6 +357,164 @@ export function SettingsView() {
                     </button>
                   ))}
                 </div>
+              </div>
+            </div>
+          )}
+
+          {tab === 'voice' && (
+            <div className="space-y-5">
+              <div className="rounded-2xl border border-[var(--bc-border)] bg-[var(--bc-surface)] p-6 space-y-5">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <h2 className="font-display text-lg font-semibold">Voice &amp; Calls</h2>
+                    <p className="text-xs text-[var(--bc-text-muted)] mt-0.5">
+                      WebRTC peer-to-peer calling status and optional TURN relay configuration.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={loadingIceHealth}
+                    onClick={() => {
+                      setLoadingIceHealth(true);
+                      void fetchCallIceHealth()
+                        .then(setIceHealth)
+                        .finally(() => setLoadingIceHealth(false));
+                    }}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-[var(--bc-border)] text-xs font-medium hover:bg-[var(--bc-surface-muted)] disabled:opacity-50 cursor-pointer"
+                  >
+                    {loadingIceHealth ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    <span>Refresh Status</span>
+                  </button>
+                </div>
+
+                {!loadingIceHealth && iceHealth && !iceHealth.turnConfigured && (
+                  <div
+                    role="status"
+                    className="flex items-start gap-3 p-4 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-200 text-xs leading-relaxed"
+                  >
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="font-medium text-amber-300">
+                        TURN relay is not configured (optional)
+                      </p>
+                      <p className="text-[var(--bc-text-secondary)]">
+                        {iceHealth.warning ||
+                          'BetterChat is using public STUN servers as a fallback. Direct peer-to-peer voice and video calls will still work wherever direct connectivity is possible, but reliable connectivity across strict NATs or corporate firewalls requires a configured and tested TURN server.'}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {!loadingIceHealth && iceHealth?.turnConfigured && (
+                  <div className="flex items-start gap-3 p-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-xs">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <p className="font-medium text-emerald-300">TURN relay active</p>
+                      <p className="text-[var(--bc-text-secondary)]">
+                        Server-side TURN relay credentials are configured using{' '}
+                        {iceHealth.authMode === 'hmac'
+                          ? 'short-lived HMAC-SHA1 REST authentication (1-hour TTL).'
+                          : 'static server-side credentials.'}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="p-4 rounded-xl border border-[var(--bc-border)] bg-[var(--bc-canvas)]">
+                    <p className="text-[11px] text-[var(--bc-text-muted)]">Connectivity mode</p>
+                    <p className="text-xs font-semibold mt-1">
+                      {loadingIceHealth
+                        ? 'Checking…'
+                        : iceHealth?.turnConfigured
+                          ? 'STUN + TURN Relay'
+                          : 'STUN Fallback (P2P)'}
+                    </p>
+                  </div>
+                  <div className="p-4 rounded-xl border border-[var(--bc-border)] bg-[var(--bc-canvas)]">
+                    <p className="text-[11px] text-[var(--bc-text-muted)]">TURN auth method</p>
+                    <p className="text-xs font-semibold mt-1">
+                      {loadingIceHealth
+                        ? 'Checking…'
+                        : iceHealth?.authMode === 'hmac'
+                          ? 'HMAC-SHA1 (Time-Limited)'
+                          : iceHealth?.authMode === 'static'
+                            ? 'Static Credentials'
+                            : 'None (Optional)'}
+                    </p>
+                  </div>
+                  <div className="p-4 rounded-xl border border-[var(--bc-border)] bg-[var(--bc-canvas)]">
+                    <p className="text-[11px] text-[var(--bc-text-muted)]">Fallback STUN servers</p>
+                    <p className="font-mono text-xs font-semibold mt-1 tabular-nums">
+                      {iceHealth?.stunServerCount ?? 3} active
+                    </p>
+                  </div>
+                </div>
+
+                <div className="pt-4 border-t border-[var(--bc-border)] space-y-2 text-xs text-[var(--bc-text-secondary)] leading-relaxed">
+                  <p className="font-medium text-[var(--bc-text)]">
+                    Transport encryption &amp; optional server setup
+                  </p>
+                  <p>
+                    Voice and video calls use <strong>WebRTC DTLS-SRTP transport encryption</strong>.
+                    This protects audio and video in transit between peers.
+                  </p>
+                  <p className="text-[var(--bc-text-muted)]">
+                    To enable TURN relay on your server, configure server-only environment variables
+                    (never prefixed with <span className="font-mono">VITE_</span>): either{' '}
+                    <span className="font-mono">TURN_URLS</span> +{' '}
+                    <span className="font-mono">TURN_SECRET</span> (recommended HMAC-SHA1) or{' '}
+                    <span className="font-mono">TURN_URLS</span> +{' '}
+                    <span className="font-mono">TURN_USERNAME</span> +{' '}
+                    <span className="font-mono">TURN_PASSWORD</span> (static credentials).
+                  </p>
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-[var(--bc-border)] bg-[var(--bc-surface)] p-6 space-y-4">
+                <div>
+                  <h2 className="font-display text-lg font-semibold">Audio Enhancement</h2>
+                  <p className="text-xs text-[var(--bc-text-muted)] mt-0.5">
+                    Optional microphone processing preferences for voice calls. Off by default.
+                  </p>
+                </div>
+
+                <div className="border-y border-[var(--bc-border)]">
+                  <Toggle
+                    label="Enhanced Voice Quality"
+                    desc="Improve voice clarity and reduce background noise during calls."
+                    checked={Boolean(settings.enhancedVoiceQuality)}
+                    onChange={(v) => void updateUserSettings({ enhancedVoiceQuality: v })}
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {[
+                    { key: 'Echo Cancellation', supported: audioCaps.echoCancellation },
+                    { key: 'Noise Suppression', supported: audioCaps.noiseSuppression },
+                    { key: 'Auto Gain Control', supported: audioCaps.autoGainControl },
+                  ].map((item) => (
+                    <div
+                      key={item.key}
+                      className="p-3.5 rounded-xl border border-[var(--bc-border)] bg-[var(--bc-canvas)]"
+                    >
+                      <p className="text-[11px] text-[var(--bc-text-muted)]">{item.key}</p>
+                      <p className="text-xs font-medium mt-1">
+                        {item.supported ? 'Supported' : 'Not reported'}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+
+                <p className="text-xs text-[var(--bc-text-muted)] leading-relaxed">
+                  {audioCaps.anySupported
+                    ? 'When enabled, BetterChat requests only the supported processing options above. Changes apply live during calls when supported by your device without disconnecting. Results depend on your microphone, browser, and environment; this does not guarantee studio-quality audio or complete background noise removal.'
+                    : 'Your current browser or device does not report support for adjustable microphone processing constraints. BetterChat will keep standard microphone behavior even if this setting is enabled.'}
+                </p>
               </div>
             </div>
           )}

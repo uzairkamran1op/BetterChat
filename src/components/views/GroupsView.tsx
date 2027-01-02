@@ -25,6 +25,7 @@ import {
   UsersRound,
   X,
 } from 'lucide-react';
+import { type StoredDeviceKeyBundle } from '../../lib/e2ee';
 import { db } from '../../lib/firebase';
 import {
   createGroup,
@@ -33,28 +34,47 @@ import {
   uploadAttachment,
   type UploadProgressState,
 } from '../../lib/firestoreService';
+import { type EffectivePresenceState } from '../../lib/presenceService';
+import {
+  filterFreshTypingUids,
+  formatTypingLabel,
+  TypingEmitter,
+  type TypingRecord,
+} from '../../lib/typingService';
 import { formatShortTime, groupNameSchema } from '../../lib/validation';
 import type { Friendship, Group, GroupMember, SharedMessage, UserProfile } from '../../types';
 import { AttachmentCard } from '../common/AttachmentCard';
 import { Avatar } from '../common/Avatar';
 import { UploadStatusBar } from '../common/UploadStatusBar';
+import {
+  VoiceMessageRecorder,
+  type RecordedVoiceMessage,
+} from '../common/VoiceMessageRecorder';
 
 interface GroupsViewProps {
   currentProfile: UserProfile;
+  deviceKeys?: StoredDeviceKeyBundle | null;
   groups: Group[];
   selectedGroupId: string | null;
   friendships: Friendship[];
   profilesMap: Record<string, UserProfile>;
+  presenceMap?: Record<string, EffectivePresenceState>;
+  messagingRestricted?: boolean;
+  disableGroupCreation?: boolean;
   onSelectGroup: (id: string | null) => void;
   onRefreshGroups: () => void;
 }
 
 export function GroupsView({
   currentProfile,
+  deviceKeys = null,
   groups,
   selectedGroupId,
   friendships,
   profilesMap,
+  presenceMap,
+  messagingRestricted = false,
+  disableGroupCreation = false,
   onSelectGroup,
   onRefreshGroups,
 }: GroupsViewProps) {
@@ -73,9 +93,14 @@ export function GroupsView({
   const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
   const [uploadingFileName, setUploadingFileName] = useState<string | undefined>(undefined);
   const [pendingRetryFile, setPendingRetryFile] = useState<{ file: File; groupId: string } | null>(null);
+  const [typingRecords, setTypingRecords] = useState<TypingRecord[]>([]);
+  const [typingTick, setTypingTick] = useState(() => Date.now());
+  const [recordingVoice, setRecordingVoice] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadCancelRef = useRef<(() => void) | null>(null);
+  const typingEmitterRef = useRef<TypingEmitter | null>(null);
+  const sendingVoiceRef = useRef(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const activeGroup = useMemo(
@@ -145,6 +170,67 @@ export function GroupsView({
     return unsub;
   }, [activeGroup?.id]);
 
+  // Group typing emitter lifecycle
+  useEffect(() => {
+    const emitter = new TypingEmitter(currentProfile.uid);
+    typingEmitterRef.current = emitter;
+    const onUnload = () => emitter.stop();
+    window.addEventListener('pagehide', onUnload);
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.removeEventListener('pagehide', onUnload);
+      window.removeEventListener('beforeunload', onUnload);
+      emitter.dispose();
+      typingEmitterRef.current = null;
+    };
+  }, [currentProfile.uid]);
+
+  useEffect(() => {
+    typingEmitterRef.current?.setTarget(
+      activeGroup ? `groups/${activeGroup.id}/typing` : null,
+    );
+  }, [activeGroup?.id]);
+
+  // Listen to active group's typing indicators
+  useEffect(() => {
+    setTypingRecords([]);
+    if (!activeGroup) return;
+    const unsub = onSnapshot(
+      collection(db, 'groups', activeGroup.id, 'typing'),
+      (snap) => {
+        const list: TypingRecord[] = snap.docs.map((d) => {
+          const data = d.data();
+          const updatedAt = data.updatedAt?.toDate?.() as Date | undefined;
+          return {
+            uid: typeof data.uid === 'string' ? data.uid : d.id,
+            isTyping: Boolean(data.isTyping),
+            updatedAtMs: updatedAt ? updatedAt.getTime() : Date.now(),
+          };
+        });
+        setTypingRecords(list);
+        setTypingTick(Date.now());
+      },
+      () => setTypingRecords([]),
+    );
+    return unsub;
+  }, [activeGroup?.id]);
+
+  useEffect(() => {
+    if (!typingRecords.some((r) => r.isTyping && r.uid !== currentProfile.uid)) return;
+    const timer = window.setInterval(() => setTypingTick(Date.now()), 2000);
+    return () => window.clearInterval(timer);
+  }, [typingRecords, currentProfile.uid]);
+
+  const groupTypingLabel = useMemo(() => {
+    const freshUids = filterFreshTypingUids(typingRecords, currentProfile.uid, typingTick);
+    if (freshUids.length === 0) return '';
+    const names = freshUids.map((uid) => {
+      const p = memberProfiles[uid] || profilesMap[uid];
+      return p?.fullName || p?.username || 'Member';
+    });
+    return formatTypingLabel(names);
+  }, [typingRecords, currentProfile.uid, typingTick, memberProfiles, profilesMap]);
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, activeGroup?.id]);
@@ -180,6 +266,7 @@ export function GroupsView({
     if (!activeGroup || !composer.trim()) return;
     const text = composer.trim();
     setComposer('');
+    typingEmitterRef.current?.stop();
     const mentions = Array.from(text.matchAll(/@([a-zA-Z0-9_]+)/g)).map((m) => m[1]).slice(0, 20);
     await addDoc(collection(db, 'groups', activeGroup.id, 'messages'), {
       senderId: currentProfile.uid,
@@ -237,6 +324,93 @@ export function GroupsView({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Upload failed.');
     } finally {
+      uploadCancelRef.current = null;
+      setUploadingFile(false);
+      setUploadProgress(null);
+      setUploadingFileName(undefined);
+    }
+  };
+
+  const handleSendGroupVoiceMessage = async (recording: RecordedVoiceMessage) => {
+    if (!activeGroup || sendingVoiceRef.current) return;
+    if (!deviceKeys) {
+      const msg = 'Your device encryption key is not ready yet. Please try again in a moment.';
+      setError(msg);
+      throw new Error(msg);
+    }
+
+    // Build per-member ECDH public key map for E2EE group voice encryption
+    const recipientKeys: Record<string, string> = {};
+    const missingKeyMembers: string[] = [];
+    for (const m of members) {
+      const mp = memberProfiles[m.uid] || profilesMap[m.uid];
+      const pubKey =
+        m.uid === currentProfile.uid
+          ? deviceKeys.publicIdentityKeyB64
+          : mp?.publicIdentityKey;
+      if (pubKey) {
+        recipientKeys[m.uid] = pubKey;
+      } else {
+        missingKeyMembers.push(mp?.fullName || mp?.username || m.uid.slice(0, 6));
+      }
+    }
+
+    if (missingKeyMembers.length > 0 || Object.keys(recipientKeys).length === 0) {
+      const msg =
+        missingKeyMembers.length > 0
+          ? `Cannot send encrypted voice message: missing device keys for ${missingKeyMembers.join(', ')}. Ask them to open BetterChat to register their key.`
+          : 'Group member encryption keys are still loading. Please try again.';
+      setError(msg);
+      throw new Error(msg);
+    }
+
+    sendingVoiceRef.current = true;
+    const groupId = activeGroup.id;
+    setError(null);
+    setUploadingFile(true);
+    setUploadingFileName(`Voice message (${recording.durationSec}s)`);
+    setUploadProgress({
+      phase: 'encrypting',
+      bytesTransferred: 0,
+      totalBytes: recording.file.size,
+      percent: 0,
+    });
+    try {
+      const attachment = await uploadAttachment({
+        scope: 'group',
+        targetId: groupId,
+        file: recording.file,
+        encrypt: true,
+        durationSec: recording.durationSec,
+        senderKeys: deviceKeys,
+        groupRecipientKeys: recipientKeys,
+        onProgress: setUploadProgress,
+        onTaskCreated: (cancel) => {
+          uploadCancelRef.current = cancel;
+        },
+      });
+      await addDoc(collection(db, 'groups', groupId, 'messages'), {
+        senderId: currentProfile.uid,
+        text: 'Voice message',
+        attachment,
+        reactions: {},
+        edited: false,
+        deleted: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'groups', groupId), {
+        lastMessagePreview: 'Encrypted voice message',
+        lastSenderId: currentProfile.uid,
+        lastMessageAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to send encrypted voice message.';
+      setError(msg);
+      throw err;
+    } finally {
+      sendingVoiceRef.current = false;
       uploadCancelRef.current = null;
       setUploadingFile(false);
       setUploadProgress(null);
@@ -307,9 +481,10 @@ export function GroupsView({
           <h1 className="font-display text-base font-semibold">Groups</h1>
           <button
             type="button"
+            disabled={disableGroupCreation}
             onClick={() => setShowCreate(true)}
-            title="Create group"
-            className="p-1.5 rounded-lg border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)] cursor-pointer"
+            title={disableGroupCreation ? 'Group creation is paused by an administrator' : 'Create group'}
+            className="p-1.5 rounded-lg border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
             <Plus className="w-4 h-4" />
           </button>
@@ -403,7 +578,12 @@ export function GroupsView({
                       const isMine = msg.senderId === currentProfile.uid;
                       return (
                         <div key={msg.id} className="flex items-start gap-3 group">
-                          <Avatar name={sender?.fullName || 'Member'} src={sender?.avatarUrl} size="sm" />
+                          <Avatar
+                            name={sender?.fullName || 'Member'}
+                            src={sender?.avatarUrl}
+                            size="sm"
+                            presence={presenceMap?.[msg.senderId] || 'offline'}
+                          />
                           <div className="min-w-0 flex-1 space-y-0.5">
                             <div className="flex items-center gap-2 text-xs">
                               <span className="font-semibold">{sender?.fullName || 'Member'}</span>
@@ -419,7 +599,12 @@ export function GroupsView({
                                 attachment={msg.attachment}
                                 senderId={msg.senderId}
                                 currentUid={currentProfile.uid}
-                                deviceKeys={null}
+                                deviceKeys={deviceKeys}
+                                senderSigningKey={
+                                  msg.senderId === currentProfile.uid
+                                    ? deviceKeys?.publicSigningKeyB64
+                                    : sender?.publicSigningKey
+                                }
                                 compact
                               />
                             )}
@@ -484,44 +669,68 @@ export function GroupsView({
                   }}
                 />
 
+                {groupTypingLabel && (
+                  <div className="px-5 py-1.5 bg-[var(--bc-surface)]/70 border-t border-[var(--bc-border)]/50 text-[11px] text-[var(--bc-text-secondary)]">
+                    {groupTypingLabel}
+                  </div>
+                )}
+
                 <form
                   onSubmit={handleSend}
                   className="p-4 border-t border-[var(--bc-border)] bg-[var(--bc-surface)] flex items-center gap-2.5 shrink-0"
                 >
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="image/*,video/*,.pdf,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.rtf,.zip,.7z,.tar,.gz,.mp3,.wav,.m4a,.ogg"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) void handleUploadFile(f);
-                      e.target.value = '';
-                    }}
-                  />
-                  <button
-                    type="button"
-                    disabled={uploadingFile}
-                    onClick={() => fileInputRef.current?.click()}
-                    className="p-2.5 rounded-xl border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)] cursor-pointer disabled:opacity-50"
-                  >
-                    <Paperclip className="w-4 h-4" />
-                  </button>
-                  <input
-                    type="text"
-                    value={composer}
-                    onChange={(e) => setComposer(e.target.value)}
-                    placeholder={`Message ${activeGroup.name} (use @username to mention)…`}
-                    maxLength={4000}
-                    className="flex-1 px-4 py-2.5 rounded-xl border border-[var(--bc-border)] bg-[var(--bc-canvas)] text-sm focus:outline-none focus:border-[var(--bc-accent)]"
-                  />
-                  <button
-                    type="submit"
-                    disabled={!composer.trim()}
-                    className="p-2.5 rounded-xl bg-[var(--bc-accent)] text-[var(--bc-accent-fg)] hover:opacity-90 cursor-pointer disabled:opacity-40"
-                  >
-                    <Send className="w-4 h-4" />
-                  </button>
+                  {messagingRestricted ? (
+                    <p className="w-full text-center text-xs text-amber-400">
+                      Your messaging permissions have been restricted by an administrator.
+                    </p>
+                  ) : (
+                    <>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept="image/*,video/*,audio/*,.pdf,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.rtf,.zip,.7z,.tar,.gz,.mp3,.wav,.m4a,.ogg,.opus,.aac,.flac,.weba"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) void handleUploadFile(f);
+                          e.target.value = '';
+                        }}
+                      />
+                      <button
+                        type="button"
+                        disabled={uploadingFile || recordingVoice}
+                        onClick={() => fileInputRef.current?.click()}
+                        className="p-2.5 rounded-xl border border-[var(--bc-border)] hover:bg-[var(--bc-surface-muted)] cursor-pointer disabled:opacity-50"
+                      >
+                        <Paperclip className="w-4 h-4" />
+                      </button>
+                      <VoiceMessageRecorder
+                        disabled={uploadingFile}
+                        onSend={handleSendGroupVoiceMessage}
+                        onError={(msg) => setError(msg)}
+                        onRecordingStateChange={setRecordingVoice}
+                      />
+                      <input
+                        type="text"
+                        value={composer}
+                        onChange={(e) => {
+                          setComposer(e.target.value);
+                          typingEmitterRef.current?.notifyInput(Boolean(e.target.value.trim()));
+                        }}
+                        onBlur={() => typingEmitterRef.current?.stop()}
+                        placeholder={`Message ${activeGroup.name} (use @username to mention)…`}
+                        maxLength={4000}
+                        className="flex-1 min-w-0 px-4 py-2.5 rounded-xl border border-[var(--bc-border)] bg-[var(--bc-canvas)] text-sm focus:outline-none focus:border-[var(--bc-accent)]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={uploadingFile || recordingVoice || !composer.trim()}
+                        className="p-2.5 rounded-xl bg-[var(--bc-accent)] text-[var(--bc-accent-fg)] hover:opacity-90 cursor-pointer disabled:opacity-40"
+                      >
+                        <Send className="w-4 h-4" />
+                      </button>
+                    </>
+                  )}
                 </form>
               </div>
 
@@ -541,7 +750,12 @@ export function GroupsView({
                       return (
                         <div key={m.uid} className="flex items-center justify-between gap-2 text-xs">
                           <div className="flex items-center gap-2 min-w-0">
-                            <Avatar name={mp?.fullName || 'Member'} src={mp?.avatarUrl} size="xs" />
+                            <Avatar
+                              name={mp?.fullName || 'Member'}
+                              src={mp?.avatarUrl}
+                              size="xs"
+                              presence={presenceMap?.[m.uid] || 'offline'}
+                            />
                             <div className="min-w-0">
                               <p className="font-medium truncate">{mp?.fullName || 'Member'}</p>
                               <p className="text-[10px] text-[var(--bc-text-muted)] capitalize">{m.role}</p>

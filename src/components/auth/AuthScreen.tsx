@@ -44,6 +44,7 @@ export function AuthScreen() {
     signupWithEmail,
     sendResetPassword,
     checkUsernameAvailable,
+    appConfig,
   } = useAuth();
 
   const [mode, setMode] = useState<AuthMode>('login');
@@ -133,6 +134,9 @@ export function AuthScreen() {
     }
 
     // Registration validation
+    if (appConfig.disableRegistrations) {
+      return setError('New account registrations are temporarily paused by an administrator.');
+    }
     const nameRes = fullNameSchema.safeParse(fullName);
     if (!nameRes.success) return setError(nameRes.error.issues[0].message);
 
@@ -441,7 +445,7 @@ export function AuthScreen() {
           </form>
 
           <div className="pt-2 text-center text-sm text-[var(--bc-text-secondary)]">
-            {mode === 'login' && (
+            {mode === 'login' && !appConfig.disableRegistrations && (
               <>
                 New to BetterChat?{' '}
                 <button
@@ -452,6 +456,11 @@ export function AuthScreen() {
                   Create an account
                 </button>
               </>
+            )}
+            {mode === 'login' && appConfig.disableRegistrations && (
+              <span className="text-xs text-[var(--bc-text-muted)]">
+                New registrations are temporarily paused.
+              </span>
             )}
             {mode === 'register' && (
               <>

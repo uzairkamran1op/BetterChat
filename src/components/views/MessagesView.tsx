@@ -7,7 +7,6 @@ import {
   orderBy,
   query,
   serverTimestamp,
-  setDoc,
   updateDoc,
 } from 'firebase/firestore';
 import {
@@ -15,6 +14,7 @@ import {
   Check,
   CheckCheck,
   Clock,
+  Flag,
   Lock,
   Paperclip,
   Pencil,
@@ -48,12 +48,24 @@ import {
   uploadAttachment,
   type UploadProgressState,
 } from '../../lib/firestoreService';
+import { type EffectivePresenceState } from '../../lib/presenceService';
+import {
+  filterFreshTypingUids,
+  formatTypingLabel,
+  TypingEmitter,
+  type TypingRecord,
+} from '../../lib/typingService';
 import { isTestFriendUid, sendTestFriendEncryptedReply } from '../../lib/testFriend';
 import { formatRelativeDate, formatShortTime } from '../../lib/validation';
 import type { Conversation, DirectMessage, UserProfile } from '../../types';
 import { AttachmentCard } from '../common/AttachmentCard';
 import { Avatar } from '../common/Avatar';
+import { ReportModal, type ReportTarget } from '../common/ReportModal';
 import { UploadStatusBar } from '../common/UploadStatusBar';
+import {
+  VoiceMessageRecorder,
+  type RecordedVoiceMessage,
+} from '../common/VoiceMessageRecorder';
 
 interface MessagesViewProps {
   currentProfile: UserProfile;
@@ -61,7 +73,9 @@ interface MessagesViewProps {
   conversations: Conversation[];
   selectedConversationId: string | null;
   profilesMap: Record<string, UserProfile>;
+  presenceMap?: Record<string, EffectivePresenceState>;
   readReceiptsEnabled: boolean;
+  messagingRestricted?: boolean;
   onSelectConversation: (id: string) => void;
   onStartCall: (peerUid: string, mode: 'audio' | 'video') => void;
   onGoToFriends: () => void;
@@ -86,12 +100,15 @@ export function MessagesView({
   conversations,
   selectedConversationId,
   profilesMap,
+  presenceMap,
   readReceiptsEnabled,
+  messagingRestricted = false,
   onSelectConversation,
   onStartCall,
   onGoToFriends,
 }: MessagesViewProps) {
   const [rawMessages, setRawMessages] = useState<DirectMessage[]>([]);
+  const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
   const [decryptedMap, setDecryptedMap] = useState<Record<string, DecryptResult>>({});
   const [optimisticMessages, setOptimisticMessages] = useState<OptimisticMessage[]>([]);
   const [composer, setComposer] = useState('');
@@ -108,10 +125,13 @@ export function MessagesView({
   const [searchOpen, setSearchOpen] = useState(false);
   const [threadSearch, setThreadSearch] = useState('');
   const [showKeyInfo, setShowKeyInfo] = useState(false);
-  const [peerTyping, setPeerTyping] = useState(false);
+  const [peerTypingRecord, setPeerTypingRecord] = useState<TypingRecord | null>(null);
+  const [typingTick, setTypingTick] = useState(() => Date.now());
+  const [recordingVoice, setRecordingVoice] = useState(false);
   const [uploadErr, setUploadErr] = useState<string | null>(null);
 
-  const typingTimeoutRef = useRef<number | null>(null);
+  const typingEmitterRef = useRef<TypingEmitter | null>(null);
+  const sendingVoiceRef = useRef(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadCancelRef = useRef<(() => void) | null>(null);
@@ -211,25 +231,64 @@ export function MessagesView({
     return unsub;
   }, [activeConv?.id, currentProfile.uid, readReceiptsEnabled]);
 
-  // Listen to peer typing indicator
+  // Manage TypingEmitter lifecycle per active conversation & unmount/unload
   useEffect(() => {
+    const emitter = new TypingEmitter(currentProfile.uid);
+    typingEmitterRef.current = emitter;
+    const onUnload = () => emitter.stop();
+    window.addEventListener('pagehide', onUnload);
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.removeEventListener('pagehide', onUnload);
+      window.removeEventListener('beforeunload', onUnload);
+      emitter.dispose();
+      typingEmitterRef.current = null;
+    };
+  }, [currentProfile.uid]);
+
+  useEffect(() => {
+    typingEmitterRef.current?.setTarget(
+      activeConv ? `conversations/${activeConv.id}/typing` : null,
+    );
+  }, [activeConv?.id]);
+
+  // Listen to peer typing indicator with automatic stale expiry tick
+  useEffect(() => {
+    setPeerTypingRecord(null);
     if (!activeConv || !peerUid) return;
     const unsub = onSnapshot(
       doc(db, 'conversations', activeConv.id, 'typing', peerUid),
       (snap) => {
         if (!snap.exists()) {
-          setPeerTyping(false);
+          setPeerTypingRecord(null);
           return;
         }
         const data = snap.data();
         const updatedAt = data.updatedAt?.toDate?.() as Date | undefined;
-        const fresh = updatedAt ? Date.now() - updatedAt.getTime() < 6000 : false;
-        setPeerTyping(Boolean(data.isTyping && fresh));
+        setPeerTypingRecord({
+          uid: peerUid,
+          isTyping: Boolean(data.isTyping),
+          updatedAtMs: updatedAt ? updatedAt.getTime() : Date.now(),
+        });
+        setTypingTick(Date.now());
       },
-      () => setPeerTyping(false),
+      () => setPeerTypingRecord(null),
     );
     return unsub;
   }, [activeConv?.id, peerUid]);
+
+  useEffect(() => {
+    if (!peerTypingRecord?.isTyping) return;
+    const timer = window.setInterval(() => setTypingTick(Date.now()), 2000);
+    return () => window.clearInterval(timer);
+  }, [peerTypingRecord?.isTyping]);
+
+  const typingLabel = useMemo(() => {
+    if (!peerTypingRecord) return '';
+    const active = filterFreshTypingUids([peerTypingRecord], currentProfile.uid, typingTick);
+    if (active.length === 0) return '';
+    return formatTypingLabel([peerProfile?.fullName || peerProfile?.username || 'Someone']);
+  }, [peerTypingRecord, currentProfile.uid, typingTick, peerProfile?.fullName, peerProfile?.username]);
 
   // Incremental async decryption: ONLY decrypt messages missing from session cache
   useEffect(() => {
@@ -330,22 +389,16 @@ export function MessagesView({
   }, [rawMessages.length, threadOptimistic.length, activeConv?.id]);
 
   const emitTyping = (isTyping: boolean) => {
-    if (!activeConv) return;
-    void setDoc(doc(db, 'conversations', activeConv.id, 'typing', currentProfile.uid), {
-      uid: currentProfile.uid,
-      isTyping,
-      updatedAt: serverTimestamp(),
-    }).catch(() => {});
+    if (!isTyping) {
+      typingEmitterRef.current?.stop();
+    } else {
+      typingEmitterRef.current?.notifyInput(true);
+    }
   };
 
   const handleComposerChange = (val: string) => {
     setComposer(val);
-    if (typingTimeoutRef.current) window.clearTimeout(typingTimeoutRef.current);
-    if (val.trim()) {
-      typingTimeoutRef.current = window.setTimeout(() => emitTyping(false), 3000);
-    } else {
-      emitTyping(false);
-    }
+    typingEmitterRef.current?.notifyInput(Boolean(val.trim()));
   };
 
   const dispatchEncryptedSend = useCallback(
@@ -553,6 +606,58 @@ export function MessagesView({
     }
   };
 
+  const handleSendVoiceMessage = async (recording: RecordedVoiceMessage) => {
+    if (!activeConv || !peerProfile || sendingVoiceRef.current) return;
+    sendingVoiceRef.current = true;
+    const convId = activeConv.id;
+    const canEncrypt = Boolean(
+      activeConv.e2eeEnabled && deviceKeys && peerProfile.publicIdentityKey,
+    );
+    setUploadErr(null);
+    setUploadingFile(true);
+    setUploadingFileName(`Voice message (${recording.durationSec}s)`);
+    setUploadProgress({
+      phase: canEncrypt ? 'encrypting' : 'uploading',
+      bytesTransferred: 0,
+      totalBytes: recording.file.size,
+      percent: 0,
+    });
+    try {
+      const attachment = await uploadAttachment({
+        scope: 'dm',
+        targetId: convId,
+        file: recording.file,
+        encrypt: canEncrypt,
+        durationSec: recording.durationSec,
+        senderKeys: deviceKeys,
+        recipientPublicIdentityKey: peerProfile.publicIdentityKey,
+        onProgress: setUploadProgress,
+        onTaskCreated: (cancel) => {
+          uploadCancelRef.current = cancel;
+        },
+      });
+      await sendDirectMessageEncrypted({
+        conversationId: convId,
+        senderProfile: currentProfile,
+        recipientProfile: peerProfile,
+        text: 'Voice message',
+        senderKeys: deviceKeys,
+        e2eeEnabled: activeConv.e2eeEnabled,
+        attachment,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to send voice message.';
+      setUploadErr(msg);
+      throw err;
+    } finally {
+      sendingVoiceRef.current = false;
+      uploadCancelRef.current = null;
+      setUploadingFile(false);
+      setUploadProgress(null);
+      setUploadingFileName(undefined);
+    }
+  };
+
   const handleDelete = async (msg: DirectMessage) => {
     if (!activeConv) return;
     evictCachedDecryptedMessage(msg.id);
@@ -661,7 +766,7 @@ export function MessagesView({
                     name={other?.fullName || 'User'}
                     src={other?.avatarUrl}
                     size="sm"
-                    presence={other?.statusVisibility || 'online'}
+                    presence={presenceMap?.[otherId] || 'offline'}
                   />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
@@ -704,7 +809,7 @@ export function MessagesView({
                   name={peerProfile.fullName}
                   src={peerProfile.avatarUrl}
                   size="sm"
-                  presence={peerProfile.statusVisibility || 'online'}
+                  presence={presenceMap?.[peerProfile.uid] || 'offline'}
                 />
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
@@ -716,15 +821,16 @@ export function MessagesView({
                     </span>
                   </div>
                   <p className="text-[11px] text-[var(--bc-text-secondary)] flex items-center gap-1.5">
-                    {canEncryptActive ? (
+                    {typingLabel ? (
+                      <span className="text-[var(--bc-text)] font-medium">{typingLabel}</span>
+                    ) : canEncryptActive ? (
                       <>
                         <ShieldCheck className="w-3 h-3 text-emerald-500 shrink-0" />
-                        <span>End-to-end encrypted</span>
+                        <span>End-to-end encrypted · {presenceMap?.[peerProfile.uid] || 'offline'}</span>
                       </>
                     ) : (
-                      <span>Standard transport · awaiting peer device key</span>
+                      <span>Standard transport · {presenceMap?.[peerProfile.uid] || 'offline'}</span>
                     )}
-                    {peerTyping && <span className="text-[var(--bc-text)]">· Typing…</span>}
                   </p>
                 </div>
               </div>
@@ -770,6 +876,21 @@ export function MessagesView({
                   className="p-2 rounded-lg text-[var(--bc-text-secondary)] hover:text-[var(--bc-text)] hover:bg-[var(--bc-surface-muted)] cursor-pointer"
                 >
                   <Video className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setReportTarget({
+                      reportedUid: peerProfile.uid,
+                      reportedLabel: `${peerProfile.fullName} (@${peerProfile.username})`,
+                      targetType: 'user',
+                      conversationId: activeConv?.id,
+                    })
+                  }
+                  title="Report user"
+                  className="p-2 rounded-lg text-[var(--bc-text-secondary)] hover:text-rose-400 hover:bg-[var(--bc-surface-muted)] cursor-pointer"
+                >
+                  <Flag className="w-4 h-4" />
                 </button>
               </div>
             </div>
@@ -1109,7 +1230,19 @@ export function MessagesView({
               }}
             />
 
+            {/* Live typing indicator bar above composer */}
+            {typingLabel && (
+              <div className="px-5 py-1.5 bg-[var(--bc-surface)]/70 border-t border-[var(--bc-border)]/50 text-[11px] text-[var(--bc-text-secondary)]">
+                {typingLabel}
+              </div>
+            )}
+
             {/* Composer */}
+            {messagingRestricted ? (
+              <div className="p-4 border-t border-[var(--bc-border)] bg-[var(--bc-surface)] text-center text-xs text-amber-400">
+                Your messaging permissions have been restricted by an administrator.
+              </div>
+            ) : (
             <form
               onSubmit={handleSend}
               className="p-4 border-t border-[var(--bc-border)] bg-[var(--bc-surface)] flex items-center gap-2.5 shrink-0"
@@ -1117,7 +1250,7 @@ export function MessagesView({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*,video/*,.pdf,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.rtf,.zip,.7z,.tar,.gz,.mp3,.wav,.m4a,.ogg"
+                accept="image/*,video/*,audio/*,.pdf,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.rtf,.zip,.7z,.tar,.gz,.mp3,.wav,.m4a,.ogg,.opus,.aac,.flac,.weba"
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
@@ -1128,12 +1261,18 @@ export function MessagesView({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={uploadingFile}
+                disabled={uploadingFile || recordingVoice}
                 title="Share file (encrypted before upload when E2EE active)"
                 className="p-2.5 rounded-xl border border-[var(--bc-border)] text-[var(--bc-text-secondary)] hover:text-[var(--bc-text)] hover:bg-[var(--bc-surface-muted)] cursor-pointer disabled:opacity-50"
               >
                 <Paperclip className="w-4 h-4" />
               </button>
+              <VoiceMessageRecorder
+                disabled={uploadingFile}
+                onSend={handleSendVoiceMessage}
+                onError={(msg) => setUploadErr(msg)}
+                onRecordingStateChange={setRecordingVoice}
+              />
               <input
                 type="text"
                 value={composer}
@@ -1145,20 +1284,22 @@ export function MessagesView({
                     : `Message @${peerProfile.username}…`
                 }
                 maxLength={4000}
-                className="flex-1 px-4 py-2.5 rounded-xl border border-[var(--bc-border)] bg-[var(--bc-canvas)] text-sm focus:outline-none focus:border-[var(--bc-accent)]"
+                className="flex-1 min-w-0 px-4 py-2.5 rounded-xl border border-[var(--bc-border)] bg-[var(--bc-canvas)] text-sm focus:outline-none focus:border-[var(--bc-accent)]"
               />
               <button
                 type="submit"
-                disabled={uploadingFile || !composer.trim()}
+                disabled={uploadingFile || recordingVoice || !composer.trim()}
                 aria-label="Send message"
                 className="p-2.5 rounded-xl bg-[var(--bc-accent)] text-[var(--bc-accent-fg)] hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-40"
               >
                 <Send className="w-4 h-4" />
               </button>
             </form>
+            )}
           </>
         )}
       </div>
+      <ReportModal target={reportTarget} onClose={() => setReportTarget(null)} />
     </div>
   );
 }

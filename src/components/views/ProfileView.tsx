@@ -2,10 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, Loader2, ShieldCheck, Upload } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { uploadProfileMedia } from '../../lib/firestoreService';
-import { isAltareMediaPointer, resolveMediaUrl } from '../../lib/storageApi';
-import { fullNameSchema, isSafeHttpUrl, usernameSchema } from '../../lib/validation';
+import { ALTARE_MEDIA_PREFIX, invalidatePresignCache } from '../../lib/storageApi';
+import { fullNameSchema, usernameSchema, validateUploadFile } from '../../lib/validation';
 import { DEFAULT_BANNER_IMAGE, type PresenceState } from '../../types';
 import { Avatar } from '../common/Avatar';
+import { BannerImage } from '../common/BannerImage';
 
 export function ProfileView() {
   const { user, profile, updateUserProfile, deviceKeys } = useAuth();
@@ -18,47 +19,73 @@ export function ProfileView() {
   const [saving, setSaving] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [uploadingBanner, setUploadingBanner] = useState(false);
+  const [bannerUploadPct, setBannerUploadPct] = useState<number>(0);
+  const [bannerPreviewUrl, setBannerPreviewUrl] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const avatarInput = useRef<HTMLInputElement | null>(null);
   const bannerInput = useRef<HTMLInputElement | null>(null);
-  const [resolvedBanner, setResolvedBanner] = useState<string>(DEFAULT_BANNER_IMAGE);
+  const bannerPreviewRef = useRef<string | null>(null);
 
   useEffect(() => {
-    let active = true;
-    const raw = profile?.bannerUrl;
-    if (!raw) {
-      setResolvedBanner(DEFAULT_BANNER_IMAGE);
-      return;
-    }
-    if (!isAltareMediaPointer(raw)) {
-      setResolvedBanner(isSafeHttpUrl(raw) ? raw : DEFAULT_BANNER_IMAGE);
-      return;
-    }
-    void resolveMediaUrl(raw).then((signed) => {
-      if (!active) return;
-      setResolvedBanner(signed && isSafeHttpUrl(signed) ? signed : DEFAULT_BANNER_IMAGE);
-    });
     return () => {
-      active = false;
+      if (bannerPreviewRef.current) {
+        URL.revokeObjectURL(bannerPreviewRef.current);
+        bannerPreviewRef.current = null;
+      }
     };
-  }, [profile?.bannerUrl]);
+  }, []);
 
   if (!profile || !user) return null;
 
+  const clearBannerPreview = () => {
+    if (bannerPreviewRef.current) {
+      URL.revokeObjectURL(bannerPreviewRef.current);
+      bannerPreviewRef.current = null;
+    }
+    setBannerPreviewUrl(null);
+  };
+
   const handleImageUpload = async (file: File, kind: 'avatar' | 'banner') => {
-    if (kind === 'avatar') setUploadingAvatar(true);
-    else setUploadingBanner(true);
+    const validationErr = validateUploadFile(file, { scope: 'profile', imagesOnly: true });
+    if (validationErr) {
+      setFeedback({ type: 'err', text: validationErr });
+      return;
+    }
+
+    if (kind === 'avatar') {
+      setUploadingAvatar(true);
+    } else {
+      setUploadingBanner(true);
+      setBannerUploadPct(0);
+      clearBannerPreview();
+      const preview = URL.createObjectURL(file);
+      bannerPreviewRef.current = preview;
+      setBannerPreviewUrl(preview);
+    }
     setFeedback(null);
+
     try {
-      const url = await uploadProfileMedia(user.uid, file, kind);
-      await updateUserProfile(kind === 'avatar' ? { avatarUrl: url } : { bannerUrl: url });
+      const pointer = await uploadProfileMedia(user.uid, file, kind, (pct) => {
+        if (kind === 'banner') setBannerUploadPct(pct);
+      });
+      if (pointer.startsWith(ALTARE_MEDIA_PREFIX)) {
+        invalidatePresignCache(pointer.slice(ALTARE_MEDIA_PREFIX.length));
+      }
+      await updateUserProfile(kind === 'avatar' ? { avatarUrl: pointer } : { bannerUrl: pointer });
+      if (kind === 'banner') {
+        clearBannerPreview();
+      }
       setFeedback({ type: 'ok', text: `${kind === 'avatar' ? 'Profile picture' : 'Banner'} updated.` });
     } catch (e) {
+      if (kind === 'banner') {
+        clearBannerPreview();
+      }
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : 'Upload failed.' });
     } finally {
       setUploadingAvatar(false);
       setUploadingBanner(false);
+      setBannerUploadPct(0);
     }
   };
 
@@ -100,12 +127,21 @@ export function ProfileView() {
         {/* Live preview card */}
         <div className="rounded-2xl border border-[var(--bc-border)] bg-[var(--bc-surface)] overflow-hidden">
           <div className="relative h-40">
-            <img
-              src={resolvedBanner}
+            <BannerImage
+              src={profile.bannerUrl}
+              fallbackSrc={DEFAULT_BANNER_IMAGE}
+              previewUrl={bannerPreviewUrl}
               alt="Profile banner"
-              referrerPolicy="no-referrer"
               className="w-full h-full object-cover"
             />
+            {uploadingBanner && (
+              <div className="absolute inset-x-0 bottom-0 h-1 bg-black/50">
+                <div
+                  className="h-full bg-white transition-all duration-150"
+                  style={{ width: `${Math.max(5, bannerUploadPct)}%` }}
+                />
+              </div>
+            )}
             <input
               ref={bannerInput}
               type="file"
@@ -121,10 +157,10 @@ export function ProfileView() {
               type="button"
               onClick={() => bannerInput.current?.click()}
               disabled={uploadingBanner}
-              className="absolute top-3 right-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#08080A]/75 text-white text-xs backdrop-blur-sm hover:bg-[#08080A] cursor-pointer"
+              className="absolute top-3 right-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#08080A]/75 text-white text-xs backdrop-blur-sm hover:bg-[#08080A] cursor-pointer disabled:opacity-70"
             >
               {uploadingBanner ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-              <span>Change banner</span>
+              <span>{uploadingBanner ? `Uploading ${bannerUploadPct}%` : 'Change banner'}</span>
             </button>
           </div>
 

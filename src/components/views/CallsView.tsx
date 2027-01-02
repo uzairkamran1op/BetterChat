@@ -1,5 +1,6 @@
 import { Phone, PhoneIncoming, PhoneOutgoing, Video } from 'lucide-react';
 import { formatRelativeDate } from '../../lib/validation';
+import { type EffectivePresenceState } from '../../lib/presenceService';
 import type { CallSession, Friendship, UserProfile } from '../../types';
 import { Avatar } from '../common/Avatar';
 
@@ -8,6 +9,7 @@ interface CallsViewProps {
   friendships: Friendship[];
   calls: CallSession[];
   profilesMap: Record<string, UserProfile>;
+  presenceMap?: Record<string, EffectivePresenceState>;
   onStartCall: (peerUid: string, mode: 'audio' | 'video') => void;
 }
 
@@ -16,6 +18,7 @@ export function CallsView({
   friendships,
   calls,
   profilesMap,
+  presenceMap,
   onStartCall,
 }: CallsViewProps) {
   const friendUids = friendships.map((f) => f.participants.find((id) => id !== currentUid) || '');
@@ -46,10 +49,17 @@ export function CallsView({
                 return (
                   <div key={uid} className="p-4 flex items-center justify-between gap-4">
                     <div className="flex items-center gap-3 min-w-0">
-                      <Avatar name={p?.fullName || 'User'} src={p?.avatarUrl} size="sm" presence={p?.statusVisibility || 'online'} />
+                      <Avatar
+                        name={p?.fullName || 'User'}
+                        src={p?.avatarUrl}
+                        size="sm"
+                        presence={presenceMap?.[uid] || 'offline'}
+                      />
                       <div className="min-w-0">
                         <p className="text-sm font-medium truncate">{p?.fullName || 'BetterChat User'}</p>
-                        <p className="text-xs font-mono text-[var(--bc-text-muted)] truncate">@{p?.username || uid.slice(0, 8)}</p>
+                        <p className="text-xs font-mono text-[var(--bc-text-muted)] truncate">
+                          @{p?.username || uid.slice(0, 8)} · {presenceMap?.[uid] || 'offline'}
+                        </p>
                       </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
