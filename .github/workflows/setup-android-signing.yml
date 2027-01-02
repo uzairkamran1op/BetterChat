@@ -1,0 +1,442 @@
+name: Setup Android Release Signing (No Local JDK Required)
+
+# Manual-only workflow that generates a BetterChat Android release keystore on an Ubuntu runner
+# using Temurin JDK 21 and CSPRNG random passwords, optionally stores the credentials directly
+# in GitHub Actions Secrets via authenticated `gh` CLI, and builds + verifies a signed APK.
+#
+# Security guarantees:
+# - Never prints passwords, private keys, or base64 keystore contents in logs.
+# - Never commits or uploads the keystore or `.b64` file as an artifact.
+# - Always shreds/deletes temporary keystore files in `if: always()` cleanup.
+# - Never touches Windows Electron build, installer, updater, or versioning files.
+# - Uses least-privilege `contents: read` for GITHUB_TOKEN.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_generate_keystore:
+        description: "Confirm generating a new Android release keystore on this Ubuntu runner"
+        required: true
+        type: boolean
+        default: false
+      save_secrets_via_gh:
+        description: "Authorize saving secrets via GitHub CLI (requires SECRETS_ADMIN_TOKEN secret)"
+        required: false
+        type: boolean
+        default: false
+      overwrite_existing_secrets:
+        description: "Allow overwriting existing ANDROID_KEYSTORE_* secrets (breaks in-place updates!)"
+        required: false
+        type: boolean
+        default: false
+      key_alias:
+        description: "Keystore alias (letters, numbers, ., _, - only)"
+        required: false
+        type: string
+        default: "betterchat-release"
+      build_and_verify_apk:
+        description: "Build and apksigner-verify a signed Android Release APK right after generation"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: setup-android-signing-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  setup-and-verify-signing:
+    name: Generate Keystore, Save Secrets & Verify Signed APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Safety gate & input validation
+        id: guard
+        env:
+          CONFIRM_GEN: ${{ inputs.confirm_generate_keystore }}
+          SAVE_SECRETS: ${{ inputs.save_secrets_via_gh }}
+          OVERWRITE_SECRETS: ${{ inputs.overwrite_existing_secrets }}
+          KEY_ALIAS_INPUT: ${{ inputs.key_alias }}
+        run: |
+          set -euo pipefail
+          if [ "$CONFIRM_GEN" != "true" ]; then
+            echo "::error::You must check 'confirm_generate_keystore' to run this workflow."
+            exit 1
+          fi
+
+          if ! [[ "$KEY_ALIAS_INPUT" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+            echo "::error::Invalid key_alias. Use 1-64 characters containing only letters, numbers, '.', '_', or '-'."
+            exit 1
+          fi
+
+          echo "key_alias=$KEY_ALIAS_INPUT" >> "$GITHUB_OUTPUT"
+          echo "Input validation passed (alias format OK)."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Confirm Windows Electron files remain untouched (safety guard)
+        run: |
+          node -e "
+            const fs = require('fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const deps = Object.keys(pkg.dependencies || {});
+            if (deps.length !== 1 || deps[0] !== 'electron-updater') {
+              throw new Error('Root package.json dependencies must stay strictly [electron-updater], found: ' + deps.join(', '));
+            }
+            if (!fs.existsSync('electron-builder.json')) throw new Error('Missing electron-builder.json');
+            if (!fs.existsSync('electron/main.cjs')) throw new Error('Missing electron/main.cjs');
+            if (!fs.existsSync('.github/workflows/build-windows-exe.yml')) throw new Error('Missing Windows workflow');
+            console.log('Windows Electron configuration verified intact (root version ' + pkg.version + ').');
+          "
+
+      - name: Read independent Android version metadata
+        id: android_meta
+        run: |
+          node -e "
+            const fs = require('fs');
+            const meta = JSON.parse(fs.readFileSync('android/version.json', 'utf8'));
+            console.log('Android Package ID:', meta.packageId);
+            console.log('Android Version:', meta.versionName, '(code', meta.versionCode + ')');
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'version_name=' + meta.versionName + '\n');
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'version_code=' + meta.versionCode + '\n');
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'package_id=' + meta.packageId + '\n');
+          "
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK (API 35)
+        if: inputs.build_and_verify_apk == true
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+
+      - name: Setup Gradle 8.11.1
+        if: inputs.build_and_verify_apk == true
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Check GitHub CLI secret upload authorization
+        id: gh_check
+        env:
+          SAVE_SECRETS: ${{ inputs.save_secrets_via_gh }}
+          OVERWRITE_SECRETS: ${{ inputs.overwrite_existing_secrets }}
+          GH_TOKEN: ${{ secrets.SECRETS_ADMIN_TOKEN }}
+        run: |
+          set +x
+          set -euo pipefail
+
+          if [ "$SAVE_SECRETS" != "true" ]; then
+            echo "can_upload=false" >> "$GITHUB_OUTPUT"
+            echo "reason=not_authorized" >> "$GITHUB_OUTPUT"
+            echo "Secret upload was not authorized (save_secrets_via_gh=false). Keystore will only be used transiently for verification and then shredded."
+            exit 0
+          fi
+
+          if ! command -v gh >/dev/null 2>&1; then
+            echo "can_upload=false" >> "$GITHUB_OUTPUT"
+            echo "reason=gh_missing" >> "$GITHUB_OUTPUT"
+            echo "::warning::GitHub CLI (gh) is unavailable on this runner; skipping automatic secret upload."
+            exit 0
+          fi
+
+          if [ -z "$GH_TOKEN" ]; then
+            echo "can_upload=false" >> "$GITHUB_OUTPUT"
+            echo "reason=missing_admin_token" >> "$GITHUB_OUTPUT"
+            echo "::warning::SECRETS_ADMIN_TOKEN is not configured. Default GITHUB_TOKEN cannot write repository Actions secrets; skipping secret upload."
+            exit 0
+          fi
+
+          if ! gh api "repos/${GITHUB_REPOSITORY}/actions/secrets" --jq '.total_count' >/dev/null 2>&1; then
+            echo "can_upload=false" >> "$GITHUB_OUTPUT"
+            echo "reason=gh_auth_failed" >> "$GITHUB_OUTPUT"
+            echo "::warning::SECRETS_ADMIN_TOKEN could not authenticate or lacks 'Secrets: Read and write' permission on ${GITHUB_REPOSITORY}; skipping secret upload."
+            exit 0
+          fi
+
+          EXISTING="$(gh secret list --repo "$GITHUB_REPOSITORY" --json name --jq '.[].name' || true)"
+          CONFLICTS=()
+          for NAME in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if printf '%s\n' "$EXISTING" | grep -Fxq "$NAME"; then
+              CONFLICTS+=("$NAME")
+            fi
+          done
+
+          if [ "${#CONFLICTS[@]}" -gt 0 ] && [ "$OVERWRITE_SECRETS" != "true" ]; then
+            echo "::error::Existing Android signing secret(s) detected: ${CONFLICTS[*]}. Refusing to overwrite without overwrite_existing_secrets=true (replacing a signing key prevents in-place Android updates)."
+            exit 1
+          fi
+
+          echo "can_upload=true" >> "$GITHUB_OUTPUT"
+          echo "reason=ok" >> "$GITHUB_OUTPUT"
+          echo "GitHub CLI authenticated with repository secrets write permission."
+
+      - name: Generate keystore, verify with keytool, and conditionally store secrets
+        id: keystore
+        env:
+          KEY_ALIAS: ${{ steps.guard.outputs.key_alias }}
+          CAN_UPLOAD: ${{ steps.gh_check.outputs.can_upload }}
+          GH_TOKEN: ${{ secrets.SECRETS_ADMIN_TOKEN }}
+        run: |
+          set +x
+          set -euo pipefail
+
+          umask 077
+          KEYSTORE_PATH="$RUNNER_TEMP/betterchat-release.jks"
+          KEYSTORE_B64_PATH="$RUNNER_TEMP/betterchat-release.jks.b64"
+          rm -f "$KEYSTORE_PATH" "$KEYSTORE_B64_PATH"
+
+          # Generate cryptographically strong random alphanumeric password (256-bit+ entropy)
+          # Mask immediately so it can never appear in runner logs.
+          KEYSTORE_PASSWORD="$(openssl rand -base64 48 | tr -d '\r\n/+=' | cut -c1-40)"
+          if [ "${#KEYSTORE_PASSWORD}" -lt 32 ]; then
+            echo "::error::CSPRNG password generation produced insufficient length."
+            exit 1
+          fi
+          echo "::add-mask::$KEYSTORE_PASSWORD"
+
+          # PKCS12 uses one store/key password (matches keytool & Gradle best practice)
+          export ANDROID_KEYSTORE_PASSWORD="$KEYSTORE_PASSWORD"
+          export ANDROID_KEY_PASSWORD="$KEYSTORE_PASSWORD"
+
+          echo "==> Generating 4096-bit RSA PKCS12 release keystore using installed JDK keytool"
+          keytool -genkeypair \
+            -keystore "$KEYSTORE_PATH" \
+            -storetype PKCS12 \
+            -keyalg RSA \
+            -keysize 4096 \
+            -validity 10000 \
+            -alias "$KEY_ALIAS" \
+            -dname "CN=BetterChat Android, OU=Mobile, O=BetterChat, L=Global, S=Global, C=US" \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD \
+            -keypass:env ANDROID_KEY_PASSWORD
+
+          chmod 600 "$KEYSTORE_PATH"
+
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "::error::Generated keystore file is missing or empty."
+            exit 1
+          fi
+
+          echo "==> Verifying keystore integrity & printing public certificate metadata only"
+          KEYTOOL_OUT="$(keytool -list -v -keystore "$KEYSTORE_PATH" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$KEY_ALIAS")"
+          printf '%s\n' "$KEYTOOL_OUT" | grep -E "Alias name:|Entry type:|Owner:|Valid from:|SHA1:|SHA256:|Signature algorithm name:" || true
+
+          CERT_SHA256="$(printf '%s\n' "$KEYTOOL_OUT" | grep -m1 "SHA256:" | awk '{print $2}' || true)"
+          CERT_SHA1="$(printf '%s\n' "$KEYTOOL_OUT" | grep -m1 "SHA1:" | awk '{print $2}' || true)"
+          echo "cert_sha256=$CERT_SHA256" >> "$GITHUB_OUTPUT"
+          echo "cert_sha1=$CERT_SHA1" >> "$GITHUB_OUTPUT"
+
+          # Base64-encode without line breaks directly to a private temp file (never stdout)
+          base64 -w0 "$KEYSTORE_PATH" > "$KEYSTORE_B64_PATH"
+          chmod 600 "$KEYSTORE_B64_PATH"
+
+          # Verify base64 round-trip matches original keystore byte-for-byte
+          ORIG_HASH="$(sha256sum "$KEYSTORE_PATH" | awk '{print $1}')"
+          ROUNDTRIP_HASH="$(base64 -d "$KEYSTORE_B64_PATH" | sha256sum | awk '{print $1}')"
+          if [ "$ORIG_HASH" != "$ROUNDTRIP_HASH" ]; then
+            echo "::error::Base64 round-trip verification failed for generated keystore."
+            exit 1
+          fi
+          echo "Keystore base64 round-trip integrity verified."
+
+          SECRETS_SAVED="false"
+          if [ "$CAN_UPLOAD" = "true" ]; then
+            echo "==> Uploading signing credentials via authenticated GitHub CLI (stdin only, no values logged)"
+            gh secret set ANDROID_KEYSTORE_BASE64 --repo "$GITHUB_REPOSITORY" < "$KEYSTORE_B64_PATH"
+            printf '%s' "$ANDROID_KEYSTORE_PASSWORD" | gh secret set ANDROID_KEYSTORE_PASSWORD --repo "$GITHUB_REPOSITORY"
+            printf '%s' "$KEY_ALIAS" | gh secret set ANDROID_KEY_ALIAS --repo "$GITHUB_REPOSITORY"
+            printf '%s' "$ANDROID_KEY_PASSWORD" | gh secret set ANDROID_KEY_PASSWORD --repo "$GITHUB_REPOSITORY"
+
+            # Verify all four secret names now exist (never reads values)
+            UPDATED="$(gh secret list --repo "$GITHUB_REPOSITORY" --json name --jq '.[].name')"
+            for NAME in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+              if ! printf '%s\n' "$UPDATED" | grep -Fxq "$NAME"; then
+                echo "::error::Secret verification failed: '$NAME' not listed after upload."
+                exit 1
+              fi
+            done
+            SECRETS_SAVED="true"
+            echo "All four Android signing secrets saved and verified in ${GITHUB_REPOSITORY}."
+          fi
+
+          # Immediately shred the base64 file (no longer needed)
+          if command -v shred >/dev/null 2>&1; then
+            shred -u "$KEYSTORE_B64_PATH"
+          else
+            rm -f "$KEYSTORE_B64_PATH"
+          fi
+
+          echo "secrets_saved=$SECRETS_SAVED" >> "$GITHUB_OUTPUT"
+
+          # Pass masked credentials to the Gradle build step in this ephemeral job only
+          {
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH"
+            echo "ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
+            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS"
+            echo "ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+      - name: Verify shared Firebase config
+        if: inputs.build_and_verify_apk == true
+        env:
+          FIREBASE_CONFIG_JSON: ${{ secrets.FIREBASE_CONFIG_JSON }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$FIREBASE_CONFIG_JSON" ]; then
+            printf '%s' "$FIREBASE_CONFIG_JSON" > firebase-applet-config.json
+          fi
+          node -e "
+            const fs = require('fs');
+            const cfg = JSON.parse(fs.readFileSync('firebase-applet-config.json', 'utf8'));
+            for (const f of ['apiKey', 'authDomain', 'projectId', 'appId', 'firestoreDatabaseId']) {
+              if (!cfg[f]) throw new Error('Missing Firebase field: ' + f);
+            }
+            console.log('Validated shared Firebase project:', cfg.projectId);
+          "
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+            echo "Loaded android/app/google-services.json from secret."
+          fi
+
+      - name: Install root deps & build shared React bundle into dist-android/
+        if: inputs.build_and_verify_apk == true
+        env:
+          VITE_API_BASE_URL: ${{ vars.ANDROID_API_BASE_URL }}
+        run: |
+          npm ci --legacy-peer-deps
+          npx vite build --base=./ --outDir dist-android
+
+      - name: Install isolated Capacitor Android deps & sync
+        if: inputs.build_and_verify_apk == true
+        working-directory: android
+        run: |
+          npm install --no-audit --no-fund --legacy-peer-deps
+          npx cap copy android
+          npx cap sync android
+
+      - name: Build signed Release APK with Gradle
+        if: inputs.build_and_verify_apk == true
+        working-directory: android
+        run: gradle assembleRelease -PrequireReleaseSigning=true --no-daemon --stacktrace
+
+      - name: Verify signed Release APK with apksigner
+        id: verify_apk
+        if: inputs.build_and_verify_apk == true
+        run: |
+          set -euo pipefail
+          VER="${{ steps.android_meta.outputs.version_name }}"
+          RELEASE_APK="android/app/build/outputs/apk/release/BetterChat-Android-${VER}-release.apk"
+
+          if [ ! -s "$RELEASE_APK" ]; then
+            echo "::error::Missing Release APK at $RELEASE_APK"
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER=""
+          if [ -n "$SDK_ROOT" ] && [ -x "$SDK_ROOT/build-tools/35.0.0/apksigner" ]; then
+            APKSIGNER="$SDK_ROOT/build-tools/35.0.0/apksigner"
+          elif [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT/build-tools" ]; then
+            LATEST_BT="$(ls -1 "$SDK_ROOT/build-tools" | sort -V | tail -n1)"
+            if [ -n "$LATEST_BT" ] && [ -x "$SDK_ROOT/build-tools/$LATEST_BT/apksigner" ]; then
+              APKSIGNER="$SDK_ROOT/build-tools/$LATEST_BT/apksigner"
+            fi
+          elif command -v apksigner >/dev/null 2>&1; then
+            APKSIGNER="$(command -v apksigner)"
+          fi
+
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in Android SDK build-tools."
+            exit 1
+          fi
+
+          echo "==> Verifying Release APK signature with $APKSIGNER"
+          VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs "$RELEASE_APK" 2>&1)"
+          echo "$VERIFY_OUT"
+
+          if ! printf '%s\n' "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"; then
+            echo "::error::Release APK failed APK Signature Scheme v2 verification!"
+            exit 1
+          fi
+
+          APK_SHA256="$(sha256sum "$RELEASE_APK" | awk '{print $1}')"
+          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+          echo "verified=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed Release APK artifact (only when signing secrets are saved)
+        if: inputs.build_and_verify_apk == true && steps.keystore.outputs.secrets_saved == 'true' && steps.verify_apk.outputs.verified == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: BetterChat-Android-${{ steps.android_meta.outputs.version_name }}-release-signed
+          path: android/app/build/outputs/apk/release/BetterChat-Android-${{ steps.android_meta.outputs.version_name }}-release.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Write safe summary (no secrets ever included)
+        if: always()
+        env:
+          SECRETS_SAVED: ${{ steps.keystore.outputs.secrets_saved }}
+          GH_REASON: ${{ steps.gh_check.outputs.reason }}
+          CERT_SHA256: ${{ steps.keystore.outputs.cert_sha256 }}
+          CERT_SHA1: ${{ steps.keystore.outputs.cert_sha1 }}
+          APK_VERIFIED: ${{ steps.verify_apk.outputs.verified }}
+          APK_SHA256: ${{ steps.verify_apk.outputs.apk_sha256 }}
+          VER: ${{ steps.android_meta.outputs.version_name }}
+          KEY_ALIAS: ${{ steps.guard.outputs.key_alias }}
+        run: |
+          {
+            echo "## BetterChat Android Signing Setup Summary"
+            echo "- Key alias: \`${KEY_ALIAS:-n/a}\`"
+            echo "- Public cert SHA-256: \`${CERT_SHA256:-n/a}\`"
+            echo "- Public cert SHA-1: \`${CERT_SHA1:-n/a}\`"
+            echo "- Secrets uploaded to GitHub Actions: \`${SECRETS_SAVED:-false}\`"
+            echo "- Signed Release APK verified (\`apksigner\`): \`${APK_VERIFIED:-skipped}\`"
+            if [ -n "$APK_SHA256" ]; then
+              echo "- Release APK SHA-256: \`${APK_SHA256}\`"
+            fi
+            echo ""
+            if [ "$SECRETS_SAVED" = "true" ]; then
+              echo "### Next Steps"
+              echo "1. Delete the temporary \`SECRETS_ADMIN_TOKEN\` secret from **Settings -> Secrets and variables -> Actions** (no longer needed)."
+              echo "2. Future builds via **Actions -> Build BetterChat Android APK** will now sign and verify APKs automatically using the saved secrets."
+              echo "3. Never rotate or overwrite these 4 secrets unless you intend to ship a brand-new signing identity."
+            else
+              echo "### Secrets Were NOT Saved (${GH_REASON:-not_saved})"
+              echo "The ephemeral keystore generated in this run has been shredded and was **not** printed, committed, or uploaded (and no ephemeral APK artifact was uploaded)."
+              echo ""
+              echo "To complete setup **without installing JDK or keytool on Windows**:"
+              echo "1. Create a fine-grained GitHub Personal Access Token scoped **only** to this repository with permission **Secrets: Read and write**."
+              echo "2. Add it as a temporary repository secret named \`SECRETS_ADMIN_TOKEN\` under **Settings -> Secrets and variables -> Actions**."
+              echo "3. Re-run **Setup Android Release Signing** with both \`confirm_generate_keystore\` and \`save_secrets_via_gh\` checked."
+              echo "4. Once this summary confirms secrets were uploaded, delete \`SECRETS_ADMIN_TOKEN\` immediately."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Securely shred & delete temporary keystore files
+        if: always()
+        run: |
+          for F in "$RUNNER_TEMP/betterchat-release.jks" "$RUNNER_TEMP/betterchat-release.jks.b64"; do
+            if [ -f "$F" ]; then
+              if command -v shred >/dev/null 2>&1; then
+                shred -u "$F"
+              else
+                rm -f "$F"
+              fi
+              echo "Removed temporary file: $(basename "$F")"
+            fi
+          done

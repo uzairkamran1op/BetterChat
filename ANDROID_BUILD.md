@@ -47,9 +47,25 @@ Release builds **fail closed** if any signing secret is missing — unsigned rel
 | `GOOGLE_SERVICES_JSON` | Optional Firebase Android config for native FCM push notifications |
 | `ANDROID_API_BASE_URL` (Variable) | Optional override for BetterChat Express API URL (uploads / ICE servers) |
 
-### Generating Your Release Keystore Securely
+### Generating Your Release Keystore Without Installing JDK or `keytool` (Recommended)
 
-Run the helper script **locally** (never commit the generated file or passwords):
+Use the manual workflow **Actions → Setup Android Release Signing (No Local JDK Required)** to generate the keystore directly on an Ubuntu runner with CSPRNG random passwords (nothing printed, committed, or uploaded):
+
+1. Create a **fine-grained GitHub Personal Access Token** scoped **only** to this repository with repository permission **Secrets: Read and write** (GitHub's built-in `GITHUB_TOKEN` cannot create or update Actions Secrets).
+2. Add it temporarily under **Settings → Secrets and variables → Actions → New repository secret** as:
+   - `SECRETS_ADMIN_TOKEN`
+3. Open **Actions → Setup Android Release Signing (No Local JDK Required) → Run workflow** and check:
+   - `confirm_generate_keystore` ✅
+   - `save_secrets_via_gh` ✅
+   - `build_and_verify_apk` ✅
+4. Wait for the workflow to generate the keystore, verify it with `keytool`, save all four `ANDROID_KEYSTORE_*` / `ANDROID_KEY_*` secrets via `gh secret set`, build the signed Release APK, and pass `apksigner verify --verbose --print-certs`.
+5. **Delete `SECRETS_ADMIN_TOKEN`** immediately afterward — all future builds in **Build BetterChat Android APK** will use the saved secrets automatically.
+
+> If `SECRETS_ADMIN_TOKEN` is missing or lacks permission, the workflow refuses to print or upload the keystore, shreds the temporary key file, and posts safe instructions in the run summary. It also refuses to overwrite existing `ANDROID_KEYSTORE_*` secrets unless `overwrite_existing_secrets` is explicitly checked.
+
+### Optional: Generating Your Release Keystore Locally (Manual Fallback)
+
+If you prefer generating the keystore yourself on a machine that has JDK installed (never commit the generated file or passwords):
 
 ```bash
 # Linux / macOS
@@ -66,7 +82,7 @@ base64 -w0 "$HOME/.android/betterchat-release.jks"   # Linux (copy to ANDROID_KE
 [Convert]::ToBase64String([IO.File]::ReadAllBytes("$HOME\.android\betterchat-release.jks")) | Set-Clipboard
 ```
 
-Back up the keystore file and passwords securely offline. Losing them prevents Android from installing future updates over an existing install.
+Then manually create the four secrets listed above under **GitHub → Settings → Secrets and variables → Actions**.
 
 ### Signature Verification (`apksigner verify`)
 
