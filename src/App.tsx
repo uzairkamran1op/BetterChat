@@ -2,8 +2,9 @@
  * BetterChat — Made by Uzair
  * The OG Developer: Uzair
  */
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
+import { initAndroidNativeUI } from './lib/androidBridge';
 import { AuthScreen } from './components/auth/AuthScreen';
 import { OnboardingScreen } from './components/auth/OnboardingScreen';
 import { VerifyEmailScreen } from './components/auth/VerifyEmailScreen';
@@ -105,6 +106,10 @@ function BetterChatRouter() {
 }
 
 export default function App() {
+  useEffect(() => {
+    void initAndroidNativeUI();
+  }, []);
+
   return (
     <ErrorBoundary>
       <UpdaterProvider>

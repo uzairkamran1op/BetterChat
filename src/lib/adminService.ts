@@ -16,6 +16,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { auth, db } from './firebase';
+import { resolveApiUrl } from './platform';
 import {
   DEFAULT_APP_GLOBAL_CONFIG,
   isBootstrapOwnerEmail,
@@ -75,7 +76,7 @@ export interface AdminHealthResponse {
 export async function verifyAdminSessionServer(): Promise<AdminSessionVerifyResponse> {
   const token = await auth.currentUser?.getIdToken();
   if (!token) throw new Error('Not signed in.');
-  const res = await fetch('/api/admin/session/verify', {
+  const res = await fetch(resolveApiUrl('/api/admin/session/verify'), {
     headers: { Authorization: `Bearer ${token}` },
   });
   const json = await res.json().catch(() => ({}));
@@ -88,7 +89,7 @@ export async function verifyAdminSessionServer(): Promise<AdminSessionVerifyResp
 export async function fetchAdminPlatformHealth(): Promise<AdminHealthResponse> {
   const token = await auth.currentUser?.getIdToken();
   if (!token) throw new Error('Not signed in.');
-  const res = await fetch('/api/admin/health', {
+  const res = await fetch(resolveApiUrl('/api/admin/health'), {
     headers: { Authorization: `Bearer ${token}` },
   });
   const json = await res.json().catch(() => ({}));

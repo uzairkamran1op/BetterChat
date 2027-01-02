@@ -1,0 +1,8 @@
+{
+  "appName": "BetterChat",
+  "packageId": "com.betterchat.app",
+  "versionName": "1.0.0",
+  "versionCode": 1,
+  "channel": "android-stable",
+  "notes": "Independent Android versioning. Never sync or overwrite root package.json (Windows Electron version)."
+}

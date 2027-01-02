@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bc_obsidian">#08080A</color>
+    <color name="bc_surface">#101013</color>
+    <color name="bc_white">#FFFFFF</color>
+    <color name="bc_notification_accent">#FFFFFF</color>
+    <color name="ic_launcher_background">#08080A</color>
+</resources>

@@ -15,6 +15,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { useAuth } from '../../context/AuthContext';
+import { showAndroidNotification } from '../../lib/androidBridge';
 import { playNotificationTone } from '../../lib/audio';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { createNotification, fetchMultipleProfiles } from '../../lib/firestoreService';
@@ -261,9 +262,23 @@ export function MainWorkspace() {
       (snap) => {
         const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AppNotification, 'id'>) }));
         if (initialNotifsLoaded) {
-          const addedUnread = snap.docChanges().some((c) => c.type === 'added' && !c.doc.data().read);
-          if (addedUnread && settings.notificationSounds) {
-            playNotificationTone(true);
+          const addedUnreadDocs = snap
+            .docChanges()
+            .filter((c) => c.type === 'added' && !c.doc.data().read);
+          if (addedUnreadDocs.length > 0) {
+            if (settings.notificationSounds) {
+              playNotificationTone(true);
+            }
+            const latest = addedUnreadDocs[0].doc.data() as Omit<AppNotification, 'id'>;
+            const isCall = latest.type === 'call_incoming';
+            void showAndroidNotification({
+              title: latest.title || 'BetterChat',
+              body: latest.body || 'You have a new notification',
+              channelId: isCall ? 'betterchat_calls' : 'betterchat_messages',
+              soundEnabled: isCall
+                ? settings.callNotifications && settings.notificationSounds
+                : settings.notificationSounds,
+            });
           }
         }
         initialNotifsLoaded = true;

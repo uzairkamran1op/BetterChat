@@ -1,4 +1,5 @@
 import { auth } from './firebase';
+import { resolveApiUrl } from './platform';
 
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -45,7 +46,7 @@ export async function fetchCallIceHealth(): Promise<CallIceHealth> {
   }
 
   try {
-    const res = await fetch('/api/calls/health', {
+    const res = await fetch(resolveApiUrl('/api/calls/health'), {
       method: 'GET',
       signal: AbortSignal.timeout(4000),
     });
@@ -100,7 +101,7 @@ export async function fetchIceConfiguration(): Promise<IceConfigResult> {
 
   try {
     const token = await user.getIdToken();
-    const res = await fetch('/api/calls/ice-servers', {
+    const res = await fetch(resolveApiUrl('/api/calls/ice-servers'), {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(4000),

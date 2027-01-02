@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BetterChat</string>
+    <string name="title_activity_main">BetterChat</string>
+    <string name="package_name">com.betterchat.app</string>
+    <string name="custom_url_scheme">com.betterchat.app</string>
+</resources>

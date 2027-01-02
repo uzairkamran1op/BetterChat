@@ -1,4 +1,5 @@
 import { auth } from './firebase';
+import { resolveApiUrl } from './platform';
 
 export const ALTARE_MEDIA_PREFIX = 'altare-key:';
 
@@ -267,7 +268,7 @@ async function uploadSameOriginFallback(
 ): Promise<BackendUploadResponse> {
   return new Promise<BackendUploadResponse>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/storage/upload', true);
+    xhr.open('POST', resolveApiUrl('/api/storage/upload'), true);
     xhr.setRequestHeader('Authorization', `Bearer ${token}`);
     xhr.setRequestHeader('Content-Type', params.contentType || 'application/octet-stream');
     xhr.setRequestHeader('X-Storage-Scope', params.scope);
@@ -366,7 +367,7 @@ export async function uploadToAltareViaBackend(
 
   // 2. Web app: presign directly via same-origin server -> direct XHR PUT to Altare U3
   const token = await getAuthToken();
-  const presignRes = await fetch('/api/storage/presign-upload', {
+  const presignRes = await fetch(resolveApiUrl('/api/storage/presign-upload'), {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -448,7 +449,7 @@ export async function requestPresignedDownloadUrl(
   }
 
   const token = await getAuthToken();
-  const res = await fetch('/api/storage/presign-download', {
+  const res = await fetch(resolveApiUrl('/api/storage/presign-download'), {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -499,7 +500,7 @@ export async function fetchAltareBytes(storageKey: string): Promise<ArrayBuffer>
 
   const token = await getAuthToken();
   const proxyRes = await fetch(
-    `/api/storage/download?key=${encodeURIComponent(storageKey)}`,
+    resolveApiUrl(`/api/storage/download?key=${encodeURIComponent(storageKey)}`),
     {
       headers: { Authorization: `Bearer ${token}` },
     },
@@ -521,7 +522,7 @@ export async function deleteAltareObject(storageKey: string): Promise<void> {
   }
 
   const token = await getAuthToken();
-  const res = await fetch('/api/storage/object', {
+  const res = await fetch(resolveApiUrl('/api/storage/object'), {
     method: 'DELETE',
     headers: {
       Authorization: `Bearer ${token}`,

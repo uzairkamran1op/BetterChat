@@ -10,3 +10,17 @@ coverage/
 !build/icon.svg
 !build/icon.png
 !build/icon.ico
+
+# Isolated Android build outputs & private signing keys
+dist-android/
+android/node_modules/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/google-services.json
+android/capacitor.settings.gradle
+android/app/capacitor.build.gradle
+*.jks
+*.keystore
+

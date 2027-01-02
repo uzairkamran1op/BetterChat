@@ -1,0 +1,14 @@
+include ':app'
+
+// Capacitor Android runtime library (installed inside isolated android/node_modules)
+def capAndroidDir = new File(settingsDir, 'node_modules/@capacitor/android/capacitor')
+if (capAndroidDir.exists()) {
+    include ':capacitor-android'
+    project(':capacitor-android').projectDir = capAndroidDir
+}
+
+// Auto-generated Capacitor plugin bindings created by `npx cap sync android`
+def capSettings = new File(settingsDir, 'capacitor.settings.gradle')
+if (capSettings.exists()) {
+    apply from: capSettings
+}

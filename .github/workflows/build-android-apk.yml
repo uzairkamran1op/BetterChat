@@ -1,0 +1,219 @@
+name: Build BetterChat Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish Android APK to an independent android-v* GitHub Release (never affects Windows latest.yml)"
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "android/**"
+      - ".github/workflows/build-android-apk.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android:
+    name: Build Android APKs (Debug & Release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK (API 35)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Read independent Android version metadata
+        id: android_meta
+        run: |
+          node -e "
+            const fs = require('fs');
+            const meta = JSON.parse(fs.readFileSync('android/version.json', 'utf8'));
+            console.log('Android Package ID:', meta.packageId);
+            console.log('Android Version:', meta.versionName, '(code', meta.versionCode + ')');
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'version_name=' + meta.versionName + '\n');
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'version_code=' + meta.versionCode + '\n');
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'package_id=' + meta.packageId + '\n');
+          "
+
+      - name: Verify shared Firebase config & optional Android secrets
+        env:
+          FIREBASE_CONFIG_JSON: ${{ secrets.FIREBASE_CONFIG_JSON }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$FIREBASE_CONFIG_JSON" ]; then
+            printf '%s' "$FIREBASE_CONFIG_JSON" > firebase-applet-config.json
+            echo "Loaded firebase-applet-config.json from secret."
+          fi
+          node -e "
+            const fs = require('fs');
+            const cfg = JSON.parse(fs.readFileSync('firebase-applet-config.json', 'utf8'));
+            for (const f of ['apiKey', 'authDomain', 'projectId', 'appId', 'firestoreDatabaseId']) {
+              if (!cfg[f]) throw new Error('Missing Firebase field: ' + f);
+            }
+            console.log('Validated shared Firebase project:', cfg.projectId);
+          "
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+            echo "Loaded android/app/google-services.json from secret (native FCM enabled)."
+          elif [ -f android/app/google-services.json ]; then
+            echo "Using checked-in android/app/google-services.json."
+          else
+            echo "No google-services.json provided; building APK without native FCM registration (Firestore notifications remain active)."
+          fi
+
+      - name: Confirm Windows Electron files remain untouched (safety guard)
+        run: |
+          node -e "
+            const fs = require('fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const deps = Object.keys(pkg.dependencies || {});
+            if (deps.length !== 1 || deps[0] !== 'electron-updater') {
+              throw new Error('Root package.json dependencies must stay strictly [electron-updater], found: ' + deps.join(', '));
+            }
+            if (!fs.existsSync('electron-builder.json')) throw new Error('Missing electron-builder.json');
+            if (!fs.existsSync('electron/main.cjs')) throw new Error('Missing electron/main.cjs');
+            console.log('Windows Electron configuration verified intact (root version ' + pkg.version + ').');
+          "
+
+      - name: Install root frontend build dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Build shared BetterChat React bundle into dist-android/
+        env:
+          VITE_API_BASE_URL: ${{ vars.ANDROID_API_BASE_URL }}
+        run: npx vite build --base=./ --outDir dist-android
+
+      - name: Install isolated Capacitor Android dependencies & sync
+        working-directory: android
+        run: |
+          npm install --no-audit --no-fund --legacy-peer-deps
+          npx cap copy android
+          npx cap sync android
+
+      - name: Configure optional Android release keystore
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/betterchat-release.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/betterchat-release.jks" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Release keystore configured from GitHub Secrets."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "No release keystore secrets set; release APK will be built unsigned."
+          fi
+
+      - name: Build Debug & Release APKs with Gradle
+        working-directory: android
+        run: gradle assembleDebug assembleRelease --no-daemon --stacktrace
+
+      - name: Verify generated Android APKs
+        run: |
+          VER="${{ steps.android_meta.outputs.version_name }}"
+          DEBUG_APK="android/app/build/outputs/apk/debug/BetterChat-Android-${VER}-debug.apk"
+          RELEASE_APK="android/app/build/outputs/apk/release/BetterChat-Android-${VER}-release.apk"
+          if [ ! -s "$DEBUG_APK" ]; then
+            ls -la android/app/build/outputs/apk/debug/ || true
+            echo "ERROR: Missing Debug APK at $DEBUG_APK"
+            exit 1
+          fi
+          if [ ! -s "$RELEASE_APK" ]; then
+            ls -la android/app/build/outputs/apk/release/ || true
+            echo "ERROR: Missing Release APK at $RELEASE_APK"
+            exit 1
+          fi
+          ls -lh "$DEBUG_APK" "$RELEASE_APK"
+          echo "## BetterChat Android APKs (v${VER})" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Package ID: \`${{ steps.android_meta.outputs.package_id }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Signed release APK: \`${{ steps.signing.outputs.signed }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Debug APK: \`BetterChat-Android-${VER}-debug.apk\` ($(stat -c%s "$DEBUG_APK") bytes)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Release APK: \`BetterChat-Android-${VER}-release.apk\` ($(stat -c%s "$RELEASE_APK") bytes)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BetterChat-Android-${{ steps.android_meta.outputs.version_name }}-debug
+          path: android/app/build/outputs/apk/debug/BetterChat-Android-${{ steps.android_meta.outputs.version_name }}-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BetterChat-Android-${{ steps.android_meta.outputs.version_name }}-release
+          path: android/app/build/outputs/apk/release/BetterChat-Android-${{ steps.android_meta.outputs.version_name }}-release.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish independent Android GitHub Release (never affects Windows latest)
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER="${{ steps.android_meta.outputs.version_name }}"
+          TAG="android-v${VER}"
+          DEBUG_APK="android/app/build/outputs/apk/debug/BetterChat-Android-${VER}-debug.apk"
+          RELEASE_APK="android/app/build/outputs/apk/release/BetterChat-Android-${VER}-release.apk"
+          NOTES_FILE="$RUNNER_TEMP/android-release-notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          # BetterChat Android v${VER}
+
+          Separate Android release for **${{ steps.android_meta.outputs.package_id }}**.
+          This release does **not** overwrite or trigger updates for the Windows desktop app.
+
+          - **Release APK:** \`BetterChat-Android-${VER}-release.apk\` (signed: \`${{ steps.signing.outputs.signed }}\`)
+          - **Debug APK:** \`BetterChat-Android-${VER}-debug.apk\` (installable for testing)
+          - **Backend:** Shared BetterChat Firebase project
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DEBUG_APK" "$RELEASE_APK" --clobber
+            gh release edit "$TAG" --notes-file "$NOTES_FILE" --latest=false
+          else
+            gh release create "$TAG" "$DEBUG_APK" "$RELEASE_APK" \
+              --title "BetterChat Android v${VER}" \
+              --notes-file "$NOTES_FILE" \
+              --latest=false \
+              --prerelease=false
+          fi
+
+      - name: Cleanup temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/betterchat-release.jks"
